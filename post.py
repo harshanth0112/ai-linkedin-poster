@@ -204,21 +204,20 @@ talking to another. Return JSON with two keys:
     Never invent numbers, benchmark results, percentages, or quotes.
     Make it punchy. Never open with a generic headline, 'Breaking:', or 'Exciting news'.
   - Blank line.
-  - Body: 3 concise micro-bullet takeaways with bold bullet titles where appropriate (such as • The Shift: ..., • The Benchmark: ..., • The Bottleneck: ...). Adapt or omit labels if the story does not support a benchmark or bottleneck.
-    Keep each bullet 1-2 punchy sentences. High density, easy to scan on mobile.
+  - Body: Write two or three short plain-text paragraphs. Explain what changed, who is affected, and one concrete implication. Preserve qualifiers such as planned, reported, and in preview.
     Today's angle: {angle}.
   - Blank line.
-  - One line starting with "My take:" that takes a clear, reasoned stance on what this means for builders and practitioners.
+  - Add one reasoned interpretation in natural prose. Explain the practical implication or uncertainty without repeating the hook.
   - Blank line.
-  - Call-To-Action (CTA): one specific, natural question or invite encouraging readers to share their experience, implementation, or setup in the comments (e.g. 'Drop your thoughts below: would you deploy this in production today or wait?').
+  - Close with one specific question about a decision or trade-off raised by the story. Avoid comment bait.
   - Exactly {HASHTAG_COUNT} hashtags on the last line: 2 broad ones (e.g. #AI,
     #ArtificialIntelligence), then {HASHTAG_COUNT - 2} specific to THIS story. CamelCase, no duplicates.
-  - Max 2 emojis total. No URLs.
+  - No emojis or URLs.
 "image_prompt": a vivid illustration prompt for a wide background image that represents the
   news as a visual METAPHOR (for example a lone robot hand at a crossroads, a cracked glass
   shield, a bridge being built). Image generators cannot spell, so the scene must contain
   nothing that would carry writing: no screens, websites, forms, documents, signs, books,
-  badges or interface panels. Describe objects, light, colour and mood only.
+  badges or interface panels. Use a single story-specific focal point in the upper half of a realistic editorial image. Use natural lighting, a restrained palette, and open space in the lower third for a headline. Avoid generic robots and glowing circuitry.
 
 Rules:
 - Every factual claim (names, numbers, dates, quotes) must come directly from the article info
@@ -369,8 +368,7 @@ def _poster_prompt(article, errors=""):
     if style == "meme":
         meme_instruction = """
 IMPORTANT: The user explicitly requested MEME style image captions.
-Always set "tone": "funny" unless the story involves tragic events (death, accidents, crimes, disasters).
-Craft a hilarious, highly relatable contrast or dialogue about this AI news (e.g., expectation vs reality, AI model vs GPU bill, AI vs junior dev, tech boss vs engineer).
+Choose an original setup and payoff about one specific detail of this story. Use two short lines a colleague could read at a glance. Try expectation versus reality, a visual choice, or a reaction. Design a fictional scene whose expression or props complete the joke. Avoid borrowed characters, stock meme catchphrases, and invented quotes from real people. Use editorial tone for sensitive stories.
 """
     return f"""You design a professional editorial tech-news infographic or relatable tech meme for a LinkedIn post.
 Return JSON with these keys:
@@ -585,7 +583,7 @@ def write_poster_captions(article, attempts=2):
 
 def poster_style():
     """story/editorial (default) | meme | classic (headline on image)."""
-    return os.getenv("POSTER_STYLE", "story").strip().lower()
+    return os.getenv("POSTER_STYLE", "meme").strip().lower()
 
 def poster_alt(captions, article):
     """Accessible alt text: the words on the poster, else the article title."""

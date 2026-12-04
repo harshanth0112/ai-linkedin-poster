@@ -2,7 +2,7 @@ name: AI LinkedIn Poster
 
 on:
   schedule:
-    - cron: "30 3 * * *" # Daily at 03:30 UTC (9:00 AM IST).
+    - cron: "30 2 * * *" # Daily at 02:30 UTC (8:00 AM IST).
   workflow_dispatch:
     inputs:
       dry_run:
@@ -58,12 +58,13 @@ jobs:
           LINKEDIN_TOKEN: ${{ secrets.LINKEDIN_TOKEN }}
           LINKEDIN_AUTHOR: ${{ secrets.LINKEDIN_AUTHOR }}
           LINKEDIN_VERSION: "202609"
+          NEWS_WINDOW_HOURS: "24"
           MIN_SCORE: "6.7"
           # Engagement settings
           SOURCE_IN_COMMENT: "1"     # link goes in the first comment, not the post body
           IMAGE_MODE: "always"       # always | never | alternate (A/B test image vs text-only)
-          POSTER_STYLE: "meme"       # meme = relatable tech meme card | story = editorial infographic | classic = headline on image
-          HASHTAG_COUNT: "8"         # hashtags per post (3-15); topped up with story-related tags if the model gives fewer
+          POSTER_STYLE: "meme"
+          HASHTAG_COUNT: "3"         # hashtags per post (3-5)
           POSTER_FOOTER: ""          # optional small tag on the poster, e.g. "@yourname"
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}   # optional: phone reminder to reply in the first hour
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}

@@ -22,7 +22,7 @@ Runs daily on a GitHub Actions cron job. Free to operate (uses free-tier APIs).
 ## 🏗️ Architecture
 
 ```
-GitHub Actions cron (daily 03:30 UTC)
+GitHub Actions cron (daily 02:30 UTC)
         │
         ▼
    trending.py          ← fetches & ranks 20+ AI RSS feeds in parallel
@@ -174,7 +174,7 @@ In **Actions → AI LinkedIn Poster → Run workflow**, set `dry_run: true`. The
 
 ### Schedule
 
-Runs daily at **03:30 UTC (9:00 AM IST)**. Edit `cron` in `post.yml` to change the time.
+Runs daily at **02:30 UTC (8:00 AM IST)**. Edit `cron` in `post.yml` to change the time.
 
 ---
 

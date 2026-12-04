@@ -190,16 +190,19 @@ def _overlay_title(img, title):
     # Dark gradient over the lower part so the text is always readable.
     shade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     sd = ImageDraw.Draw(shade)
-    start = int(H * 0.40)
+    start = int(H * 0.30)
     for y in range(start, H):
-        alpha = int(215 * (y - start) / (H - start))
+        alpha = min(250, int(370 * (y - start) / (H - start)))
         sd.line([(0, y), (W, y)], fill=(0, 0, 0, alpha))
     img = Image.alpha_composite(img, shade)
 
     d = ImageDraw.Draw(img)
     size = 56
-    lines = textwrap.wrap(title, width=30, max_lines=3, placeholder="...")
     font = _font(size)
+    for width in range(37, 0, -1):
+        lines = textwrap.wrap(title, width=width, max_lines=3, placeholder="…")
+        if all(d.textlength(line, font=font) <= W - 120 for line in lines):
+            break
     line_h = int(size * 1.25)
     y = H - 50 - line_h * len(lines)
     for line in lines:
@@ -229,22 +232,20 @@ def _overlay_meme(img, captions):
         l2_who = (captions.get("line2_who") or "ME").upper()
         l2 = captions.get("line2")
 
-        # Top dialog card (Speaker 1)
-        card_w = int(W * 0.88)
-        card_x = (W - card_w) // 2
-        card_h = 100
-        y1 = 35
-
-        # Background rounded box for readability
-        draw.rounded_rectangle([card_x, y1, card_x + card_w, y1 + card_h], radius=16, fill=(15, 23, 42, 230), outline=(56, 189, 248, 255), width=3)
-        draw.text((card_x + 25, y1 + 14), f"[{l1_who}]", font=_font(28), fill=(56, 189, 248, 255))
-        draw.text((card_x + 25, y1 + 50), l1, font=_font(32), fill=(255, 255, 255, 255))
-
-        # Bottom dialog card (Speaker 2 / Punchline)
-        y2 = H - card_h - 35
-        draw.rounded_rectangle([card_x, y2, card_x + card_w, y2 + card_h], radius=16, fill=(15, 23, 42, 230), outline=(244, 63, 94, 255), width=3)
-        draw.text((card_x + 25, y2 + 14), f"[{l2_who}]", font=_font(28), fill=(244, 63, 94, 255))
-        draw.text((card_x + 25, y2 + 50), l2, font=_font(32), fill=(255, 255, 255, 255))
+        for speaker, line, top in ((l1_who, l1, True), (l2_who, l2, False)):
+            font = _font(42)
+            width = min(48, len(line))
+            while width > 1:
+                lines = textwrap.wrap(line, width=width)
+                if all(draw.textlength(part, font=font) <= W - 96 for part in lines):
+                    break
+                width -= 1
+            height = 52 + 50 * len(lines)
+            y = 0 if top else H - height
+            draw.rectangle((0, y, W, y + height), fill=(17, 20, 26))
+            draw.text((48, y + 8), speaker, font=_font(23), fill=(255, 204, 115))
+            for index, part in enumerate(lines):
+                draw.text((48, y + 37 + 50 * index), part, font=font, fill="white")
     else:
         # Editorial / Punchy headline top & bottom banner
         headline = captions.get("headline", "")
@@ -266,11 +267,15 @@ def _overlay_meme(img, captions):
 # ---------- Public function ----------
 def make_image(prompt, headline=None, path="image.jpg", captions=None):
     """Returns the saved image path. headline = short text drawn on the thumbnail (optional)."""
+    if captions:
+        scene = captions.get("scene") or captions.get("scene_prompt")
+        if scene:
+            prompt = f"{scene}. Original editorial illustration, clear focal subject in the middle, no text or logos."
     img = _ai_image(prompt) or _fallback_background()
     img = ImageOps.fit(img, (W, H), method=Image.Resampling.LANCZOS)  # crop/resize to exactly 1200x627
     if captions:
         img = _overlay_meme(img, captions)
     elif headline and os.getenv("THUMB_TEXT", "1") == "1":
         img = _overlay_title(img, headline)
-    img.save(path, "JPEG", quality=90)
+    img.save(path, "JPEG", quality=94, subsampling=0, optimize=True)
     return path
