@@ -176,6 +176,18 @@ In **Actions → AI LinkedIn Poster → Run workflow**, set `dry_run: true`. The
 
 Runs daily at **02:30 UTC (8:00 AM IST)**. Edit `cron` in `post.yml` to change the time.
 
+Local preview in PowerShell
+
+```powershell
+$env:DRY_RUN = "1"
+$env:NEWS_WINDOW_HOURS = "24"
+python post.py
+```
+
+Review `preview.txt`, `image.jpg`, and `run-report.json`. The Actions job uploads available outputs as artifacts. Runs dispatched on feature branches use preview mode. The default branch can publish on schedule or through manual dispatch with dry run cleared. See the secrets table above for provider and LinkedIn setup.
+
+If publication is uncertain, inspect the Actions log and LinkedIn activity before clearing the date reservation. A reservation intentionally blocks another publishing attempt for that IST date.
+
 ---
 
 ## 🛡️ Security

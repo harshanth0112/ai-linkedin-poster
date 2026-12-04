@@ -6,9 +6,10 @@ import json       # for parsing Gemini's JSON responses
 import os         # for reading environment variables (secrets, settings)
 import re         # for regex: cleaning text, finding hashtags, emoji matching
 import sys        # for reading command-line arguments (e.g. --reset-preview)
-from datetime import date, datetime, timezone  # for timestamps and daily rotation logic
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path                       # for cross-platform file reading/writing
-from urllib.parse import quote                 # for safely encoding URLs in LinkedIn API calls
+from urllib.parse import quote, urlsplit
+import subprocess
 
 import requests           # for making HTTP requests to LinkedIn API and LLM APIs
 from dotenv import load_dotenv  # for loading secrets from .env file during local development
@@ -560,12 +561,16 @@ def write_poster_captions(article, attempts=2):
     errors = ""
     for n in range(1, attempts + 1):
         try:
-            data = _parse_json(call_gemini(_poster_prompt(article, errors), json_mode=True))
+            prompt = _poster_prompt(article, errors)
+            prompt += '\nReturn an object with a "concepts" array of three distinct candidates using the fields above. Put the strongest first. Vary the humor formats.'
+            data = _parse_json(call_gemini(prompt, json_mode=True))
+            options = data.get("concepts", [data]) if isinstance(data, dict) else []
         except Exception as e:   # model down, no key, bad JSON: fall back quietly
             print(f"Poster captions attempt {n}/{attempts} failed ({type(e).__name__}).")
             errors = "PREVIOUS ATTEMPT WAS NOT VALID JSON. Return only the JSON object."
             continue
-        captions = _validate_captions(data)
+        captions = next((item for option in options[:3]
+                         if (item := _validate_captions(option))), None) if isinstance(options, list) else None
         if not captions:
             print(f"Poster captions attempt {n}/{attempts}: reply missing or too long, retrying.")
             errors = ("PREVIOUS ATTEMPT FAILED: required keys missing or a line was too long. "
@@ -773,6 +778,23 @@ def _is_usable_article(article):
     summary = (article.get("summary") or "").strip()
     return bool(title) and len(summary) >= 15
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def write_run_report(status, **details):
+    report = {"timestamp_ist": datetime.now(IST).isoformat(), "status": status, **details}
+    Path("run-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def save_reservation(path, day):
+    with path.open("x", encoding="utf-8") as reservation:
+        reservation.write(day)
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        subprocess.run(["git", "add", "--", str(path)], check=True)
+        subprocess.run(["git", "commit", "-m", "Reserve LinkedIn publishing date"], check=True)
+        subprocess.run(["git", "push", "origin", "HEAD"], check=True)
+
+
 def main():
     # Special CLI flag: wipe preview history so dry-run treats all stories as unseen
     if "--reset-preview" in sys.argv:
@@ -790,7 +812,14 @@ def main():
     history_file = PREVIEW_HISTORY if is_dry_run() else HISTORY
 
     # STEP 1: Fetch and rank trending AI stories (filters out already-posted links)
+    guarded = os.getenv("DAILY_PUBLISH_GUARD") == "1" and not is_dry_run()
+    day = datetime.now(IST).date().isoformat()
+    reservation = Path(f".linkedin-publish-{day}")
+    if guarded and reservation.exists():
+        write_run_report("already_reserved")
+        return 0
     ranked = get_trending(history_file)
+    write_run_report("ranking_complete", candidates=len(ranked))
     if not ranked:
         print("OUTCOME: No eligible articles found.")
         return 0
@@ -807,6 +836,14 @@ def main():
     text = None
     image_prompt = None
     for idx, candidate in enumerate(ranked[:CANDIDATE_LIMIT], start=1):
+        if candidate["score"] < min_score:
+            break
+        source = urlsplit(candidate["link"])
+        if source.scheme not in ("http", "https") or not source.hostname:
+            continue
+        if os.getenv("REQUIRE_CORROBORATION") == "1" and not candidate.get("corroborated"):
+            print(f"Candidate {idx} skipped: insufficient independent coverage.")
+            continue
         try:
             enriched = enrich(candidate)
         except Exception as e:
@@ -848,6 +885,13 @@ def main():
     # STEP 6: Always write preview.txt so dry-run and live runs both leave an artifact
     preview = text + (f"\n\n[FIRST COMMENT]\n{source_line}" if source_in_comment() else "")
     Path("preview.txt").write_text(preview, encoding="utf-8")
+    details = {
+        "candidate_count": len(ranked), "headline": article["title"],
+        "source": article["link"], "published_at": str(article.get("when", "")),
+        "summary": article["summary"], "concept": captions,
+        "image": str(img_path) if img_path else None, "caption": text,
+    }
+    write_run_report("preview" if is_dry_run() else "validated_draft", **details)
 
     # STEP 7: Dry-run mode → print preview and stop. Nothing is sent to LinkedIn.
     if is_dry_run():
@@ -874,19 +918,27 @@ def main():
 
     # STEP 10: Record the article as posted BEFORE publishing
     # (so if LinkedIn times out, we don't accidentally double-post on retry)
+    if guarded:
+        save_reservation(reservation, day)
     record_posted(HISTORY, article)
     try:
         # STEP 11: Upload image and publish the post to LinkedIn
         img_urn = upload_image(img_path) if with_image else None  # get LinkedIn image URN
         post_id = publish(text, img_urn, poster_alt(captions, article))  # create the post
+        if not post_id:
+            raise requests.exceptions.RequestException("LinkedIn did not return a post ID")
         print("Posted:", post_id)
     except requests.exceptions.HTTPError as e:
         # LinkedIn returned a 4xx/5xx: the post definitely did NOT go through.
         # Roll back the history record so we can retry next time.
         unrecord_posted(HISTORY, article)
+        if guarded and e.response is not None and 400 <= e.response.status_code < 500:
+            reservation.unlink()
+        write_run_report("linkedin_http_error", **details)
         print(f"OUTCOME: LinkedIn upload or publishing failed ({type(e).__name__}: {e}).")
         raise
     except requests.exceptions.RequestException as e:
+        write_run_report("publication_unconfirmed", **details)
         # Timeout / connection error: the post MAY have gone through.
         # Keep the history record to avoid a duplicate post.
         print("Warning: post may have gone through (network error). Record kept.")
@@ -899,6 +951,7 @@ def main():
 
     # STEP 13: Log this post to CSV for analytics, then send phone reminder
     log_post(article, post_id, text, with_image)
+    write_run_report("published", linkedin_url=f"https://www.linkedin.com/feed/update/{post_id}/", **details)
     remind_first_hour(post_id)  # push to ntfy.sh so you engage with comments in first hour
     print("OUTCOME: Published successfully.")
     return 0
