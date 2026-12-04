@@ -241,7 +241,7 @@ def _overlay_meme(img, captions):
                     break
                 width -= 1
             height = 52 + 50 * len(lines)
-            y = 0 if top else H - height
+            y = 0 if top else img.height - height
             draw.rectangle((0, y, W, y + height), fill=(17, 20, 26))
             draw.text((48, y + 8), speaker, font=_font(23), fill=(255, 204, 115))
             for index, part in enumerate(lines):
@@ -272,10 +272,13 @@ def make_image(prompt, headline=None, path="image.jpg", captions=None):
         if scene:
             prompt = f"{scene}. Original editorial illustration, clear focal subject in the middle, no text or logos."
     img = _ai_image(prompt) or _fallback_background()
-    img = ImageOps.fit(img, (W, H), method=Image.Resampling.LANCZOS)  # crop/resize to exactly 1200x627
+    size = (W, W) if captions and captions.get("tone") == "funny" else (W, H)
+    img = ImageOps.fit(img, size, method=Image.Resampling.LANCZOS)
     if captions:
         img = _overlay_meme(img, captions)
     elif headline and os.getenv("THUMB_TEXT", "1") == "1":
         img = _overlay_title(img, headline)
+    if size == (W, W):
+        img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
     img.save(path, "JPEG", quality=94, subsampling=0, optimize=True)
     return path

@@ -232,6 +232,7 @@ def _fetch_one_feed(url, weight, posted_links, seen):
             "summary": summary,
             "when": when,
             "source": feed.feed.get("title", url),
+            "publisher": _get_domain((e.get("source") or {}).get("href") or link),
             "weight": weight,
             "feed_url": url,
         })
@@ -281,6 +282,12 @@ def rank(items, now=None, hn=None):
         builder_boost = 1.5 if BUILDER_TERMS.search(it["title"]) or BUILDER_TERMS.search(it["summary"]) else 0.0
         panic_penalty = -1.5 if SENSATIONALISM_TERMS.search(it["title"]) else 0.0
         it["covered_by"] = len(outlets)
+        publisher = it.get("publisher")
+        it["corroborated"] = bool(publisher and publisher != "news.google.com" and any(
+            other.get("publisher") not in (None, "", publisher, "news.google.com")
+            and _same_story(toks[idx], toks[j])
+            for j, other in enumerate(items)
+        ))
         it["hn_points"] = points
         it["marketing"] = marketing < 0
         it["topic"] = classify_topic(it["title"], it.get("summary", ""))

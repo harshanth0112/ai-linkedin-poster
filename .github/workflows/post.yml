@@ -1,6 +1,9 @@
 name: AI LinkedIn Poster
 
 on:
+  push:
+    branches:
+      - codex/gemini-preview
   schedule:
     - cron: "30 2 * * *" # Daily at 02:30 UTC (8:00 AM IST).
   workflow_dispatch:
@@ -48,6 +51,11 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
           pip install -r requirements.txt
+      - name: Configure history commits
+        if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true'
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
       - name: Run poster
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -59,6 +67,7 @@ jobs:
           LINKEDIN_AUTHOR: ${{ secrets.LINKEDIN_AUTHOR }}
           LINKEDIN_VERSION: "202609"
           NEWS_WINDOW_HOURS: "24"
+          REQUIRE_CORROBORATION: "1"
           MIN_SCORE: "6.7"
           # Engagement settings
           SOURCE_IN_COMMENT: "1"     # link goes in the first comment, not the post body
@@ -67,22 +76,25 @@ jobs:
           HASHTAG_COUNT: "3"         # hashtags per post (3-5)
           POSTER_FOOTER: ""          # optional small tag on the poster, e.g. "@yourname"
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}   # optional: phone reminder to reply in the first hour
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ (github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true') && 'false' || 'true' }}
+          DAILY_PUBLISH_GUARD: "1"
         run: python post.py
       - name: Archive preview artifacts
-        if: github.event.inputs.dry_run == 'true'
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: preview
           path: |
             preview.txt
             image.jpg
+            run-report.json
       - name: Save posted history
-        if: always() && github.event.inputs.dry_run != 'true'
+        if: always() && (github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true')
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add posted.json
+          git add -u
           [ -f post_log.csv ] && git add post_log.csv || true
 
           if git diff --staged --quiet; then
@@ -91,6 +103,6 @@ jobs:
           fi
 
           git commit -m "Update posted.json"
-          git pull --rebase origin main
-          git push origin main
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin HEAD
 
