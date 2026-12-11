@@ -1,28 +1,11 @@
-"""
-Thumbnail maker with fallbacks. Always produces a 1200x627 JPEG so a post never fails over an image.
-
-Order (a source is skipped if its key is not set):
-  1. Gemini image model(s) in GEMINI_IMAGE_MODELS (GEMINI_API_KEY)
-  2. Cloudflare Workers AI (CF_ACCOUNT_ID + CF_API_TOKEN, optional CF_IMAGE_MODEL)
-  3. Hugging Face Inference (HF_TOKEN, optional HF_IMAGE_MODEL)
-  4. Pollinations.ai (free, no key)
-  5. Plain gradient background (guaranteed)
-Then a headline is drawn on top with Pillow (AI models draw text badly, so we never ask them to).
-
-Env options (all optional):
-  GEMINI_IMAGE_MODELS  default "gemini-2.5-flash-image" (run list_models.py and look for names containing "image")
-  IMAGE_STYLE          style words added to every prompt
-  THUMB_TEXT           "1" (default) draws the headline, "0" leaves the image text-free
-"""
+"""Cloudflare image generation with a deterministic Pillow fallback."""
 import base64
 import io
 import os
-import re
 import textwrap
-import time
-import urllib.parse
 
 import requests
+from gemini_helper import HEALTH
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 W, H = 1200, 627
@@ -39,123 +22,37 @@ FONT_CANDIDATES = [
 
 
 # ---------- Sources ----------
-def _gemini_image(prompt):
-    models = [
-        m.strip()
-        for m in os.getenv(
-            "GEMINI_IMAGE_MODELS",
-            "gemini-3.1-flash-image,gemini-3-pro-image,gemini-2.5-flash-image",
-        ).split(",")
-        if m.strip()
-    ]
-    if not models:
-        print("Skipping Gemini image (GEMINI_IMAGE_MODELS is empty)")
-        return None
-    raw = os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or ""
-    keys = [k.strip() for k in re.split(r"[,;\s]+", raw) if k.strip()]
-    if not keys:
-        return None
-    for model in models:
-        for key in keys:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            body = {
-                "contents": [{"parts": [{"text": f"{prompt}. {STYLE}. Wide landscape 1.91:1 composition."}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
-            }
-            try:
-                r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=120)
-            except requests.RequestException as e:
-                print(f"Image {model}: network error ({type(e).__name__})")
-                continue
-            if r.status_code != 200:
-                print(f"Image {model}: HTTP {r.status_code} {r.text[:120]}")
-                continue
-            try:
-                for part in r.json()["candidates"][0]["content"]["parts"]:
-                    data = (part.get("inlineData") or part.get("inline_data") or {}).get("data")
-                    if data:
-                        print(f"Image from Gemini model: {model}")
-                        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
-            except Exception as e:
-                print(f"Image {model}: could not read response ({type(e).__name__})")
-                continue
-            print(f"Image {model}: response had no image")
-    return None
-
-
-def _pollinations(prompt):
-    if os.getenv("ENABLE_POLLINATIONS", "1") == "0":
-        return None
-    q = urllib.parse.quote(f"{prompt}, {STYLE}")
-    url = f"https://image.pollinations.ai/prompt/{q}?width={W}&height={H}&nologo=true&seed={int(time.time())}"
-    for _ in range(2):
-        try:
-            r = requests.get(url, timeout=120)
-            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
-                print("Image from Pollinations")
-                return Image.open(io.BytesIO(r.content)).convert("RGB")
-        except Exception as e:
-            print(f"Pollinations: {type(e).__name__}")
-        time.sleep(8)
-    return None
-
-
 def _cloudflare(prompt):
     """Cloudflare Workers AI (free daily allowance). Needs CF_ACCOUNT_ID and CF_API_TOKEN."""
     acct, tok = os.getenv("CF_ACCOUNT_ID"), os.getenv("CF_API_TOKEN")
     if not (acct and tok):
         return None
     model = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell")
+    if not HEALTH.available("Cloudflare", model):
+        return None
     url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
     try:
         r = requests.post(
             url,
             headers={"Authorization": f"Bearer {tok}"},
             json={"prompt": f"{prompt}. {STYLE}"[:1900], "steps": 4},
-            timeout=120,
+            timeout=(2, 16), allow_redirects=False,
         )
         if r.status_code != 200:
-            print(f"Cloudflare {model}: HTTP {r.status_code} {r.text[:120]}")
+            HEALTH.failed("Cloudflare", model, r.status_code, r.headers.get("Retry-After"))
+            print(f"Cloudflare: HTTP {r.status_code}")
             return None
         data = r.json()["result"]["image"]
         print("Image from Cloudflare Workers AI")
         return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
     except Exception as e:
+        HEALTH.failed("Cloudflare", model, None)
         print(f"Cloudflare: {type(e).__name__}")
         return None
 
 
-def _huggingface(prompt):
-    """Hugging Face Inference API (free monthly credits). Needs HF_TOKEN."""
-    tok = os.getenv("HF_TOKEN")
-    if not tok:
-        return None
-    model = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
-    url = f"https://router.huggingface.co/hf-inference/models/{model}"
-    try:
-        r = requests.post(
-            url,
-            headers={"Authorization": f"Bearer {tok}"},
-            json={"inputs": f"{prompt}. {STYLE}"},
-            timeout=120,
-        )
-        if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
-            print(f"Image from Hugging Face: {model}")
-            return Image.open(io.BytesIO(r.content)).convert("RGB")
-        print(f"HuggingFace {model}: HTTP {r.status_code} {r.text[:120]}")
-    except Exception as e:
-        print(f"HuggingFace: {type(e).__name__}")
-    return None
-
-
 def _ai_image(prompt):
-    """Try each image source in order; the first one that returns an image wins."""
-    for source in (_gemini_image, _cloudflare, _huggingface, _pollinations):
-        img = source(prompt)
-        if img is not None:
-            return img
-    return None
-
+    return _cloudflare(prompt)
 
 def _fallback_background():
     print("Image: using gradient fallback")
@@ -165,6 +62,12 @@ def _fallback_background():
     for y in range(H):
         t = y / (H - 1)
         d.line([(0, y), (W, y)], fill=tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)))
+    # Abstract editorial artwork with a clear focal point and headline space.
+    for radius in range(280, 60, -26):
+        d.ellipse((W // 2 - radius, H // 2 - radius, W // 2 + radius, H // 2 + radius),
+                  outline=(107, 132, 190), width=3)
+    d.rounded_rectangle((510, 220, 690, 400), radius=38, fill=(28, 42, 75), outline=(255, 204, 115), width=5)
+    d.line((565, 310, 590, 337, 640, 278), fill=(255, 204, 115), width=12)
     return img
 
 

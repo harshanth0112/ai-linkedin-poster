@@ -1,141 +1,113 @@
-"""
-LLM caller with automatic fallback: Gemini models first, then Groq models.
-Uses plain requests (no SDK needed). Returns the reply as a plain string.
-
-Order of attempts:
-  1. Each model in GEMINI_MODELS (default: gemini-3.8-flash)
-  2. Each model in GROQ_MODELS   (default: qwen/qwen3.8-27b, llama-3.3-70b-versatile)
-
-Rules:
-- Temporary errors (500/502/503) are retried a few times with growing waits.
-- 429 (quota), 404 (bad model name), 400 and others are NOT retried: move to the next model.
-- Groq is skipped automatically if GROQ_API_KEY is not set.
-- Keys are read from environment variables only, never from files.
-
-Override the order from the workflow env, e.g.
-  GEMINI_MODELS: "gemini-3.8-flash"
-  GROQ_MODELS:   "qwen/qwen3.8-27b,llama-3.3-70b-versatile"
-Model names change; check ai.google.dev and console.groq.com for what is currently available.
-"""
+"""Process-scoped provider health and bounded text generation."""
 import os
 import re
 import time
+from email.utils import parsedate_to_datetime
 
 import requests
 
 
-def _models(var, default):
-    return [m.strip() for m in os.getenv(var, default).split(",") if m.strip()]
+class ProviderHealth:
+    def __init__(self):
+        self.blocked = {}
+        self.missing = set()
 
+    def available(self, provider, model):
+        return (provider, model) not in self.missing and time.monotonic() >= self.blocked.get(provider, 0)
 
-GEMINI_MODELS = _models(
-    "GEMINI_MODELS",
-    "gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash,gemini-2.5-flash,gemini-flash-latest",
-)
-GROQ_MODELS = _models(
-    "GROQ_MODELS",
-    "qwen/qwen3.8-27b,llama-3.1-70b-versatile,llama-3.1-8b-instant",
-)
-
-
-def _gemini_keys():
-    """Return list of non-empty Gemini API keys from GEMINI_API_KEYS or GEMINI_API_KEY (comma or space separated)."""
-    raw = os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or ""
-    keys = [k.strip() for k in re.split(r"[,;\s]+", raw) if k.strip()]
-    return keys
-
-
-def _try_gemini(model, prompt, json_mode, key=None):
-    key = key or os.getenv("GEMINI_API_KEY", "")
-    body = {"contents": [{"parts": [{"text": prompt}]}]}
-    if json_mode:
-        body["generationConfig"] = {"responseMimeType": "application/json"}
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    last = ""
-    for wait in (5, 15, 30):
-        try:
-            r = requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=60)
-        except requests.RequestException as e:
-            last = f"network error ({type(e).__name__})"
-            print(f"Gemini {model}: {last}")
-            time.sleep(wait)
-            continue
-        if r.status_code == 200:
+    def failed(self, provider, model, status, retry_after=None):
+        if status == 404:
+            self.missing.add((provider, model))
+        elif status == 429:
             try:
-                return r.json()["candidates"][0]["content"]["parts"][0]["text"], ""
-            except (KeyError, IndexError):
-                return None, "empty or blocked response"
-        last = f"HTTP {r.status_code} {r.text[:150]}"
-        print(f"Gemini {model}: {last}")
-        if r.status_code in (500, 503):
-            time.sleep(wait)
-            continue
-        break  # 429 / 404 / 400: go to next model
-    return None, last
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                try:
+                    delay = parsedate_to_datetime(retry_after).timestamp() - time.time()
+                except (TypeError, ValueError, OverflowError):
+                    delay = 60
+            self.blocked[provider] = time.monotonic() + max(1, delay)
+        elif status is None or status in (401, 403) or status >= 500:
+            self.blocked[provider] = float("inf")
 
 
-def _try_groq(model, prompt, json_mode):
-    key = os.environ["GROQ_API_KEY"]
-    body = {"model": model, "messages": [{"role": "user", "content": prompt}]}
-    if json_mode:
-        body["response_format"] = {"type": "json_object"}  # prompt must mention "JSON"
-    last = ""
-    for wait in (5, 15):
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json=body,
-                timeout=90,
-            )
-        except requests.RequestException as e:
-            last = f"network error ({type(e).__name__})"
-            print(f"Groq {model}: {last}")
-            time.sleep(wait)
-            continue
-        if r.status_code == 200:
-            try:
-                text = r.json()["choices"][0]["message"]["content"]
-            except (KeyError, IndexError):
-                return None, "empty response"
-            # Reasoning models (e.g. Qwen3) may include <think>...</think>; remove it.
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-            return (text or None), ("" if text else "empty after cleanup")
-        last = f"HTTP {r.status_code} {r.text[:150]}"
-        print(f"Groq {model}: {last}")
-        if r.status_code in (500, 503):
-            time.sleep(wait)
-            continue
-        break  # 429 / 404 / 400: go to next model
-    return None, last
+HEALTH = ProviderHealth()
+GROQ_MODELS = ["qwen/qwen3.8-27b"]
+GEMINI_MODELS = ["gemini-3.5-flash"]
+_groq_catalog = None
+_text_deadline = None
+
+
+def _request(method, provider, model, url, deadline, **kwargs):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not HEALTH.available(provider, model):
+        return None
+    try:
+        response = method(url, timeout=(min(1, remaining / 3), min(7, remaining * 2 / 3)),
+                          allow_redirects=False, **kwargs)
+    except requests.RequestException as error:
+        HEALTH.failed(provider, model, None)
+        print(f"{provider}: {type(error).__name__}")
+        return None
+    if response.status_code == 200:
+        return response
+    HEALTH.failed(provider, model, response.status_code, response.headers.get("Retry-After"))
+    print(f"{provider}: HTTP {response.status_code}")
+    return None
+
+
+def _models(name, defaults):
+    return [value.strip() for value in os.getenv(name, ",".join(defaults)).split(",") if value.strip()]
 
 
 def call_gemini(prompt, json_mode=False):
-    """Name kept for compatibility: tries Gemini across available keys, then Groq. Returns text."""
-    last = "no models configured"
-    keys = _gemini_keys()
-
-    if not keys:
-        print("GEMINI_API_KEY not set; skipping Gemini.")
-        last = "GEMINI_API_KEY not set"
-    else:
-        for model in GEMINI_MODELS:
-            for key in keys:
-                text, err = _try_gemini(model, prompt, json_mode, key=key)
-                if text:
-                    print(f"Used Gemini model: {model}")
+    """Legacy entry point. Prefer an active Groq model, then Gemini."""
+    global _groq_catalog, _text_deadline
+    if _text_deadline is None:
+        _text_deadline = time.monotonic() + 20
+    key = os.getenv("GROQ_API_KEY")
+    if key:
+        headers = {"Authorization": f"Bearer {key}"}
+        if _groq_catalog is None:
+            catalog = _request(requests.get, "Groq", "catalog", "https://api.groq.com/openai/v1/models",
+                               _text_deadline, headers=headers)
+            try:
+                _groq_catalog = {item["id"] for item in catalog.json()["data"] if item.get("active", True)} if catalog is not None else set()
+            except (ValueError, KeyError, TypeError):
+                _groq_catalog = set()
+        for model in _models("GROQ_MODELS", GROQ_MODELS):
+            if model not in _groq_catalog:
+                continue
+            body = {"model": model, "messages": [{"role": "user", "content": prompt}],
+                    "max_completion_tokens": 1500, "reasoning_effort": "none"}
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
+            response = _request(requests.post, "Groq", model, "https://api.groq.com/openai/v1/chat/completions",
+                                _text_deadline, headers=headers, json=body)
+            if response is not None:
+                try:
+                    text = re.sub(r"<think>.*?</think>", "", response.json()["choices"][0]["message"]["content"],
+                                  flags=re.DOTALL).strip()
+                    if text:
+                        print(f"Text from Groq ({model})")
+                        return text
+                except (ValueError, KeyError, TypeError, IndexError):
+                    HEALTH.failed("Groq", model, 503)
+    key = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEYS", "").split(",")[0].strip()
+    if key:
+        for model in _models("GEMINI_MODELS", GEMINI_MODELS):
+            body = {"contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"maxOutputTokens": 1800}}
+            if json_mode:
+                body["generationConfig"]["responseMimeType"] = "application/json"
+            response = _request(requests.post, "Gemini", model,
+                                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                _text_deadline, headers={"x-goog-api-key": key}, json=body)
+            if response is not None:
+                try:
+                    text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    print(f"Text from Gemini ({model})")
                     return text
-                last = f"Gemini {model}: {err}"
-
-    if os.getenv("GROQ_API_KEY"):
-        print("All Gemini models failed. Trying Groq...")
-        for model in GROQ_MODELS:
-            text, err = _try_groq(model, prompt, json_mode)
-            if text:
-                print(f"Used Groq model: {model}")
-                return text
-            last = f"Groq {model}: {err}"
-    else:
-        print("GROQ_API_KEY not set; skipping Groq fallback.")
-
-    raise RuntimeError(f"All models failed. Last error: {last}")
+                except (ValueError, KeyError, TypeError, IndexError):
+                    HEALTH.failed("Gemini", model, 503)
+    raise RuntimeError("Text generation unavailable or budget exhausted")

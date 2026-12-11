@@ -7,9 +7,10 @@ import math
 import os
 import re
 import socket
+import tempfile
 from urllib.parse import urljoin, urlparse, urlunparse
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
 import ipaddress
 
 import feedparser
@@ -17,7 +18,8 @@ import requests
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (ai-linkedin-poster)"}
 WINDOW_HOURS = int(os.getenv("NEWS_WINDOW_HOURS", "48"))
-HN_LOOKUPS = int(os.getenv("HN_LOOKUPS", "15"))
+HN_LOOKUPS = min(8, max(0, int(os.getenv("HN_LOOKUPS", "0"))))
+_feed_failures = {}
 
 FEEDS = [
 # TIER 1: OFFICIAL AI COMPANIES & RESEARCH # Weight: 2.8–3.0 
@@ -165,18 +167,36 @@ def load_history(path):
                 token_sets.append(_tokens(entry["title"]))
     return links, token_sets
 
+def _write_history(path, history):
+    target = os.path.abspath(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(target),
+                                     delete=False) as f:
+        temporary = f.name
+        try:
+            json.dump(history[-500:], f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            os.unlink(temporary)
+            raise
+    try:
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def record_posted(path, article):
     history = _read_history(path)
     history.append({"link": normalise_link(article["link"]), "title": article["title"]})
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(history[-500:], f, indent=2, ensure_ascii=False)
+    _write_history(path, history)
 
 def unrecord_posted(path, article):
     history = _read_history(path)
     norm = normalise_link(article["link"])
     new_hist = [h for h in history if (isinstance(h, str) and normalise_link(h) != norm) or (isinstance(h, dict) and normalise_link(h.get("link", "")) != norm)]
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(new_hist[-500:], f, indent=2, ensure_ascii=False)
+    _write_history(path, new_hist)
 
 def _clean_html_text(raw):
     """Strip scripts/styles, HTML tags, unescape entities, and collapse whitespace."""
@@ -208,12 +228,24 @@ def _extract_feed_summary(entry):
 
 def _fetch_one_feed(url, weight, posted_links, seen):
     items = []
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username:
+        return items
+    failures, retry_at = _feed_failures.get(url, (0, None))
+    now = datetime.now(timezone.utc)
+    if retry_at and now < retry_at:
+        return items
     cutoff = datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
     try:
-        r = requests.get(url, headers=HEADERS, timeout=10)
+        r = requests.get(url, headers=HEADERS, timeout=(1, 2.5))
         r.raise_for_status()
         feed = feedparser.parse(r.content)
-    except requests.RequestException as e:
+        if not feed.version and not feed.entries:
+            raise ValueError("Invalid RSS or Atom feed")
+        _feed_failures.pop(url, None)
+    except (requests.RequestException, ValueError) as e:
+        failures += 1
+        _feed_failures[url] = (failures, now + timedelta(minutes=30) if failures >= 2 else None)
         print(f"Feed failed {url}: {type(e).__name__}")
         return []
     for e in feed.entries[:20]:
@@ -241,10 +273,18 @@ def _fetch_one_feed(url, weight, posted_links, seen):
 def fetch_candidates(posted_links):
     items = []
     seen = set()
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    ex = ThreadPoolExecutor(max_workers=max(1, len(FEEDS)))
+    try:
         futs = [ex.submit(_fetch_one_feed, u, w, posted_links, seen) for u, w in FEEDS]
-        for f in as_completed(futs):
-            items.extend(f.result())
+        for f in as_completed(futs, timeout=4):
+            try:
+                items.extend(f.result())
+            except Exception as e:
+                print(f"Feed parsing failed: {type(e).__name__}")
+    except FuturesTimeout:
+        print("RSS collection deadline reached. Ranking completed feeds.")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return items
 
 def hn_stats(link):
@@ -252,7 +292,7 @@ def hn_stats(link):
         r = requests.get(
             "https://hn.algolia.com/api/v1/search",
             params={"query": link, "restrictSearchableAttributes": "url", "tags": "story", "hitsPerPage": 3},
-            timeout=10,
+            timeout=(1, 2),
         )
         r.raise_for_status()
         hits = r.json().get("hits", [])

@@ -365,6 +365,7 @@ class TestPublishLifecycle(_TempDir):
 
         env = {
             "DRY_RUN": "0",
+            "GITHUB_ACTIONS": "false",
             "LINKEDIN_TOKEN": "tok",
             "LINKEDIN_AUTHOR": "urn:li:person:123",
         }
@@ -413,8 +414,8 @@ class TestPublishLifecycle(_TempDir):
             self._live_run({
                 "post.upload_image": _make_http_error(400),
             })
-        data = json.loads(Path("posted.json").read_text("utf-8"))
-        self.assertEqual(len(data), 0)
+        self.assertEqual(json.loads(Path("posted.json").read_text("utf-8")), [])
+        self.assertEqual(list(Path(".").glob(".linkedin-publish-*")), [])
 
     # -- RequestException (connection / timeout) keeps record --
 

@@ -9,8 +9,8 @@ Runs daily on a GitHub Actions cron job. Free to operate (uses free-tier APIs).
 ## ✨ Features
 
 - **Smart trending detection** — scores stories by recency, cross-outlet coverage, and Hacker News buzz, not just chronological order
-- **Multi-model LLM fallback** — tries Gemini first, then Groq (Qwen / Llama) automatically
-- **Multi-source image generation** — Gemini → Cloudflare Workers AI → Hugging Face → Pollinations → gradient fallback (always produces an image)
+- **Multi-model LLM fallback** — uses catalog-validated Groq Qwen with Gemini fallback
+- **Multi-source image generation** — Cloudflare Workers AI with a local Pillow fallback
 - **Prompt injection protection** — RSS content is isolated in `<article>` tags and sanitised before reaching the LLM
 - **SSRF protection** — every redirect hop is validated against a feed-domain allowlist + private-IP block
 - **Idempotent history** — if publishing fails mid-flight, the `posted.json` record is automatically rolled back
@@ -29,10 +29,10 @@ GitHub Actions cron (daily 02:30 UTC)
         │                 scores: weight × recency × coverage × HN buzz
         ▼
     post.py             ← calls LLM, validates output, publishes
-    ├── gemini_helper.py   LLM: Gemini → Groq fallback
+    ├── gemini_helper.py   LLM: Groq → Gemini fallback
     ├── poster_helper.py   image bridge
     │       └── image_helper.py → thumb.py
-    │               image: Gemini → Cloudflare → HuggingFace → Pollinations → gradient
+    │               image: Cloudflare → Pillow
     └── posted.json     deduplication history (committed after each live post)
 ```
 
@@ -42,7 +42,7 @@ GitHub Actions cron (daily 02:30 UTC)
 |---|---|
 | `post.py` | Orchestrator: fetch → write → image → publish |
 | `trending.py` | RSS ingestion, ranking, deduplication, `enrich()` |
-| `gemini_helper.py` | LLM caller with Gemini/Groq fallback and retry logic |
+| `gemini_helper.py` | Groq and Gemini with run-scoped circuit breakers |
 | `thumb.py` | Thumbnail generator (multi-source, guaranteed output) |
 | `poster_helper.py` | Thin bridge: `make_poster(article, prompt) → path` |
 | `image_helper.py` | Re-exports `make_image` from `thumb.py` |
@@ -74,7 +74,6 @@ GROQ_API_KEY=your_groq_key          # optional fallback
 # Image generation (all optional — gradient fallback always works)
 CF_ACCOUNT_ID=your_cloudflare_id
 CF_API_TOKEN=your_cloudflare_token
-HF_TOKEN=your_huggingface_token
 
 # LinkedIn (required for live posts)
 LINKEDIN_TOKEN=your_access_token
@@ -124,13 +123,10 @@ DRY_RUN=0 python post.py
 | `GROQ_API_KEY` | — | Groq API key (optional LLM fallback) |
 | `GEMINI_MODELS` | `gemini-3.8-flash` | Comma-separated Gemini text model list |
 | `GROQ_MODELS` | `qwen/qwen3.8-27b,llama-3.3-70b-versatile` | Groq model list |
-| `GEMINI_IMAGE_MODELS` | `gemini-2.5-flash-image` | Gemini image model list |
 | `CF_ACCOUNT_ID` | — | Cloudflare account ID (image generation) |
 | `CF_API_TOKEN` | — | Cloudflare API token |
 | `CF_IMAGE_MODEL` | `@cf/black-forest-labs/flux-1-schnell` | Cloudflare image model |
-| `HF_TOKEN` | — | Hugging Face token (image generation) |
 | `HF_IMAGE_MODEL` | `black-forest-labs/FLUX.1-schnell` | HF image model |
-| `ENABLE_POLLINATIONS` | `1` | Set `0` to skip Pollinations (privacy) |
 | `LINKEDIN_TOKEN` | — | LinkedIn OAuth2 access token |
 | `LINKEDIN_AUTHOR` | — | `urn:li:person:XXXX` |
 | `LINKEDIN_VERSION` | `202609` | LinkedIn API version header |
@@ -164,7 +160,6 @@ Go to **Settings → Secrets → Actions** and add:
 | `GROQ_API_KEY` | From console.groq.com (optional) |
 | `CF_ACCOUNT_ID` | From Cloudflare dashboard (optional) |
 | `CF_API_TOKEN` | Cloudflare Workers AI token (optional) |
-| `HF_TOKEN` | From huggingface.co (optional) |
 | `LINKEDIN_TOKEN` | From `get_token.py` |
 | `LINKEDIN_AUTHOR` | `urn:li:person:XXXX` (printed by `get_token.py`) |
 
@@ -251,7 +246,7 @@ ai-linkedin-poster/
 │       └── post.yml          # CI/CD pipeline
 ├── post.py                   # Main orchestrator
 ├── trending.py               # Feed fetching, ranking, enrich()
-├── gemini_helper.py          # LLM with Gemini→Groq fallback
+├── gemini_helper.py          # LLM with Groq→Gemini fallback
 ├── thumb.py                  # Image generation (multi-source)
 ├── poster_helper.py          # make_poster() bridge
 ├── image_helper.py           # Re-exports make_image
@@ -305,3 +300,25 @@ No SDKs. No paid frameworks. All APIs are called directly over HTTP.
 ## 📄 License
 
 MIT — do whatever you want, just don't commit your secrets.
+
+### Provider and LinkedIn operations
+
+Text generation checks the Groq model catalog once per run and prefers
+`qwen/qwen3.8-27b`, with Gemini as fallback. Set `GROQ_API_KEY` and
+`GEMINI_API_KEY` as repository secrets. Cloudflare uses `CF_ACCOUNT_ID` and
+`CF_API_TOKEN`. Pillow renders a local poster if Cloudflare is unavailable.
+The Actions report records elapsed time by stage. The HN lookup fan-out is
+off by default and can be enabled with `HN_LOOKUPS` (maximum 8).
+
+Set `LINKEDIN_TOKEN_EXPIRES_AT` to the timezone-aware value produced by
+`get_token.py`. An Actions warning appears within seven days of expiry.
+Run that script locally with `LI_CLIENT_ID` and `LI_CLIENT_SECRET`, then
+replace `LINKEDIN_TOKEN`, `LINKEDIN_AUTHOR`, and `LINKEDIN_TOKEN_EXPIRES_AT`
+in repository secrets. Remove the local token file afterward. The workflow
+uses member reauthorization because programmatic refresh entitlement has
+not been established for this app.
+
+A publishing reservation and story history are pushed before post creation
+in Actions. If the post response is ambiguous, inspect LinkedIn activity
+and reconcile the reservation before retrying. An explicit API rejection
+releases the reservation. Preview runs skip authentication and publishing.
