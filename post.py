@@ -241,7 +241,12 @@ Text: {summary}
 </article>
 """
     try:
-        data = _parse_json(call_gemini(prompt, json_mode=True))
+        schema = {
+            "type": "object",
+            "properties": {"post": {"type": "string"}, "image_prompt": {"type": "string"}},
+            "required": ["post", "image_prompt"],
+        }
+        data = _parse_json(call_gemini(prompt, json_mode=True, response_schema=schema))
         raw_post = limit_emojis(data["post"].strip())
         if len(re.findall(r'#\w+', raw_post)) > HASHTAG_HARD_MAX:
             post = raw_post

@@ -14,6 +14,21 @@ import thumb
 
 
 class ReliabilityTests(unittest.TestCase):
+    def test_gemini_caption_uses_schema_and_excludes_thought_parts(self):
+        schema = {"type": "object", "required": ["post", "image_prompt"]}
+        reply = Mock(status_code=200)
+        reply.json.return_value = {"candidates": [{"content": {"parts": [
+            {"thought": True, "text": "Not the caption"},
+            {"text": '{"post":"Real caption",'},
+            {"text": '"image_prompt":"An illustration"}'},
+        ]}}]}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}, clear=True), patch.multiple(
+            llm, HEALTH=llm.ProviderHealth(), _text_deadline=None
+        ), patch.object(llm.requests, "post", return_value=reply) as request:
+            self.assertEqual(llm.call_gemini("caption", json_mode=True, response_schema=schema),
+                             '{"post":"Real caption","image_prompt":"An illustration"}')
+            self.assertEqual(request.call_args.kwargs["json"]["generationConfig"]["responseJsonSchema"], schema)
+
     def test_existing_reservation_short_circuits_before_feeds_or_publish(self):
         with patch.object(post, "is_dry_run", return_value=False), patch.object(post, "preflight"), patch.object(
             post.Path, "exists", return_value=True

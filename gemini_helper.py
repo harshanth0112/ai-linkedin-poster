@@ -60,7 +60,7 @@ def _models(name, defaults):
     return [value.strip() for value in os.getenv(name, ",".join(defaults)).split(",") if value.strip()]
 
 
-def call_gemini(prompt, json_mode=False):
+def call_gemini(prompt, json_mode=False, response_schema=None):
     """Legacy entry point. Prefer an active Groq model, then Gemini."""
     global _groq_catalog, _text_deadline
     if _text_deadline is None:
@@ -100,14 +100,18 @@ def call_gemini(prompt, json_mode=False):
                     "generationConfig": {"maxOutputTokens": 1800}}
             if json_mode:
                 body["generationConfig"]["responseMimeType"] = "application/json"
+                if response_schema is not None:
+                    body["generationConfig"]["responseJsonSchema"] = response_schema
             response = _request(requests.post, "Gemini", model,
                                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                                 _text_deadline, headers={"x-goog-api-key": key}, json=body)
             if response is not None:
                 try:
-                    text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    print(f"Text from Gemini ({model})")
-                    return text
+                    parts = response.json()["candidates"][0]["content"]["parts"]
+                    text = "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
+                    if text:
+                        print(f"Text from Gemini ({model})")
+                        return text
                 except (ValueError, KeyError, TypeError, IndexError):
                     HEALTH.failed("Gemini", model, 503)
     raise RuntimeError("Text generation unavailable or budget exhausted")
