@@ -199,10 +199,10 @@ def _draft(article, errors=""):
 Write in FIRST PERSON, in a direct, conversational voice, like one smart colleague
 talking to another. Return JSON with two keys:
 
-"post": the LinkedIn post, max 1100 characters, built like this:
+"post": the LinkedIn post, aim for 650 to 850 characters, built like this:
   - Line 1 (the hook, under 140 characters, to sit above the mobile '...see more' fold):
-    Lead with an exact, surprising metric, benchmark number, speedup, or release detail supported by the source.
-    If the source contains no reliable number or metric, lead with a compelling, factual statement instead.
+    Lead with a short observation about the practical implication. Use your own phrasing and put the announcement in the next paragraph.
+    Only use a metric if it materially helps explain the news and is present in the source.
     Never invent numbers, benchmark results, percentages, or quotes.
     Make it punchy. Never open with a generic headline, 'Breaking:', or 'Exciting news'.
   - Blank line.
