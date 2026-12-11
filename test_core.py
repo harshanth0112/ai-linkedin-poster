@@ -365,6 +365,7 @@ class TestPublishLifecycle(_TempDir):
 
         env = {
             "DRY_RUN": "0",
+            "GITHUB_ACTIONS": "false",
             "LINKEDIN_TOKEN": "tok",
             "LINKEDIN_AUTHOR": "urn:li:person:123",
         }
