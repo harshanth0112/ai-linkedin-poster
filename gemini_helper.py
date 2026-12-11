@@ -43,11 +43,11 @@ def _request(method, provider, model, url, deadline, **kwargs):
     if remaining <= 0 or not HEALTH.available(provider, model):
         return None
     try:
-        response = method(url, timeout=(min(1, remaining / 3), min(3, remaining * 2 / 3)),
+        response = method(url, timeout=(min(1, remaining / 3), min(7, remaining * 2 / 3)),
                           allow_redirects=False, **kwargs)
-    except requests.RequestException:
+    except requests.RequestException as error:
         HEALTH.failed(provider, model, None)
-        print(f"{provider}: request failed")
+        print(f"{provider}: {type(error).__name__}")
         return None
     if response.status_code == 200:
         return response
@@ -64,7 +64,7 @@ def call_gemini(prompt, json_mode=False):
     """Legacy entry point. Prefer an active Groq model, then Gemini."""
     global _groq_catalog, _text_deadline
     if _text_deadline is None:
-        _text_deadline = time.monotonic() + 10
+        _text_deadline = time.monotonic() + 20
     key = os.getenv("GROQ_API_KEY")
     if key:
         headers = {"Authorization": f"Bearer {key}"}
@@ -89,6 +89,7 @@ def call_gemini(prompt, json_mode=False):
                     text = re.sub(r"<think>.*?</think>", "", response.json()["choices"][0]["message"]["content"],
                                   flags=re.DOTALL).strip()
                     if text:
+                        print(f"Text from Groq ({model})")
                         return text
                 except (ValueError, KeyError, TypeError, IndexError):
                     HEALTH.failed("Groq", model, 503)
@@ -104,7 +105,9 @@ def call_gemini(prompt, json_mode=False):
                                 _text_deadline, headers={"x-goog-api-key": key}, json=body)
             if response is not None:
                 try:
-                    return response.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    print(f"Text from Gemini ({model})")
+                    return text
                 except (ValueError, KeyError, TypeError, IndexError):
                     HEALTH.failed("Gemini", model, 503)
     raise RuntimeError("Text generation unavailable or budget exhausted")
