@@ -2,7 +2,8 @@ import os
 import requests
 import urllib.parse
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from getpass import getpass
 
 def main():
     CLIENT_ID = os.environ.get("LI_CLIENT_ID")
@@ -47,7 +48,7 @@ def main():
     print(get_auth_url())
     print("\nAfter authorizing, you will be redirected to localhost:8000/callback?code=...")
     print("Paste the FULL redirected URL here:")
-    url = input("URL: ")
+    url = getpass("Callback URL (hidden): ")
 
     parsed_url = urllib.parse.urlparse(url)
     query_params = urllib.parse.parse_qs(parsed_url.query)
@@ -66,26 +67,26 @@ def main():
     print("\nFetching token...")
     token_data = get_token(auth_code)
     token = token_data["access_token"]
-    expires_in = token_data.get("expires_in", 5184000)
+    expires_in = token_data["expires_in"]
     
     print("\nFetching user ID...")
     user_id = get_profile(token)
     author = f"urn:li:person:{user_id}"
     
-    expiry_date = datetime.now() + timedelta(seconds=expires_in)
+    expiry_date = datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
     
     out_file = ".linkedin_token.txt"
     with open(out_file, "w") as f:
         f.write(f"LINKEDIN_TOKEN={token}\n")
         f.write(f"LINKEDIN_AUTHOR={author}\n")
-        f.write(f"EXPIRY_DATE={expiry_date.isoformat()}\n")
+        f.write(f"LINKEDIN_TOKEN_EXPIRES_AT={expiry_date.isoformat()}\n")
         
     try:
         os.chmod(out_file, 0o600)
     except Exception:
         pass
         
-    print(f"Token saved to {out_file} (ends in ...{token[-4:] if len(token) >= 4 else token})")
+    print(f"Token saved to {out_file}. Update the repository secrets, then remove the local file.")
     print("Do not share this file.")
 
 if __name__ == "__main__":

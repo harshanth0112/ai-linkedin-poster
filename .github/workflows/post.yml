@@ -38,7 +38,7 @@ jobs:
   post:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
@@ -62,9 +62,9 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           LINKEDIN_TOKEN: ${{ secrets.LINKEDIN_TOKEN }}
           LINKEDIN_AUTHOR: ${{ secrets.LINKEDIN_AUTHOR }}
+          LINKEDIN_TOKEN_EXPIRES_AT: ${{ secrets.LINKEDIN_TOKEN_EXPIRES_AT }}
           LINKEDIN_VERSION: "202609"
           NEWS_WINDOW_HOURS: "24"
           REQUIRE_CORROBORATION: "1"
@@ -73,12 +73,28 @@ jobs:
           SOURCE_IN_COMMENT: "1"     # link goes in the first comment, not the post body
           IMAGE_MODE: "always"       # always | never | alternate (A/B test image vs text-only)
           POSTER_STYLE: "meme"
+          REQUIRE_MEME_CONCEPT: "1"
           HASHTAG_COUNT: "3"         # hashtags per post (3-5)
           POSTER_FOOTER: ""          # optional small tag on the poster, e.g. "@yourname"
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}   # optional: phone reminder to reply in the first hour
           DRY_RUN: ${{ (github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true') && 'false' || 'true' }}
-          DAILY_PUBLISH_GUARD: "1"
         run: python post.py
+      - name: Summarize execution
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          report = Path("run-report.json")
+          print("### LinkedIn poster")
+          if report.exists():
+              data = json.loads(report.read_text(encoding="utf-8"))
+              print(f"- Outcome: `{data['status']}`")
+              for stage, elapsed in data.get("seconds", {}).items():
+                  print(f"- {stage}: {elapsed:.2f} s")
+          else:
+              print("The poster did not produce a report. Check the job steps.")
+          PY
       - name: Archive preview artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path                       # for cross-platform file reading/writing
 from urllib.parse import quote, urlsplit
 import subprocess
+import time
 
 import requests           # for making HTTP requests to LinkedIn API and LLM APIs
 from dotenv import load_dotenv  # for loading secrets from .env file during local development
@@ -17,7 +18,7 @@ from dotenv import load_dotenv  # for loading secrets from .env file during loca
 # Load environment variables from .env (only applies locally; GitHub Actions uses Secrets)
 load_dotenv()
 
-from gemini_helper import call_gemini    # LLM caller: Gemini first, Groq as fallback
+from gemini_helper import call_gemini    # LLM caller: Groq first, Gemini as fallback
 from poster_helper import make_poster    # generates the poster image (JPG)
 from trending import enrich, get_trending, normalise_link, record_posted, unrecord_posted
 # trending.py: fetches & scores RSS feeds, enrich() fetches full article body
@@ -553,24 +554,51 @@ def _enforce_grounding(c, article):
         return c if clean(c.get("line1", "")) and clean(c.get("line2", "")) else None
     return c if clean(c.get("headline", "")) else None
 
+def _is_meme_concept(concept):
+    if concept["tone"] != "funny":
+        return False
+    labels = {concept["line1_who"].lower(), concept["line2_who"].lower()}
+    if labels & {"timeline", "headline", "news", "key metric", "announcement"}:
+        return False
+    scene = concept["scene"].lower()
+    return not re.search(r"\b(?:glowing orb|abstract sphere|circuitry|network nodes|infographic)\b", scene)
+
+
 def write_poster_captions(article, attempts=2):
     """
     Story / editorial captions + scene for the poster. Never blocks a post: returns None on any
     failure and the classic headline poster is used instead.
     """
     errors = ""
+    sensitive = re.search(
+        r"\b(?:death|deaths|fatal|crime|violence|abuse|self-harm|breach|breaches|layoffs|lawsuits?|war|disasters?|victims?)\b",
+        f"{article.get('title', '')} {article.get('summary', '')}", re.IGNORECASE,
+    )
+    require_meme = poster_style() == "meme" and not sensitive
     for n in range(1, attempts + 1):
         try:
             prompt = _poster_prompt(article, errors)
             prompt += '\nReturn an object with a "concepts" array of three distinct candidates using the fields above. Put the strongest first. Vary the humor formats.'
+            if require_meme:
+                prompt += (
+                    '\nFor this story every candidate must have tone "funny". '
+                    'Write a fictional workplace reaction with a setup and a surprising payoff. '
+                    'Keep launch dates and factual summaries for the LinkedIn caption. '
+                    'Use a recognizable setting, expressive fictional characters, and a concrete prop. '
+                    'Avoid abstract AI imagery and news labels such as Timeline.'
+                )
             data = _parse_json(call_gemini(prompt, json_mode=True))
             options = data.get("concepts", [data]) if isinstance(data, dict) else []
         except Exception as e:   # model down, no key, bad JSON: fall back quietly
             print(f"Poster captions attempt {n}/{attempts} failed ({type(e).__name__}).")
             errors = "PREVIOUS ATTEMPT WAS NOT VALID JSON. Return only the JSON object."
             continue
-        captions = next((item for option in options[:3]
-                         if (item := _validate_captions(option))), None) if isinstance(options, list) else None
+        captions = None
+        for option in options[:3] if isinstance(options, list) else []:
+            item = _validate_captions(option)
+            if item and (not require_meme or _is_meme_concept(item)):
+                captions = item
+                break
         if not captions:
             print(f"Poster captions attempt {n}/{attempts}: reply missing or too long, retrying.")
             errors = ("PREVIOUS ATTEMPT FAILED: required keys missing or a line was too long. "
@@ -628,7 +656,7 @@ def upload_image(path):
         "https://api.linkedin.com/rest/images?action=initializeUpload",
         headers=li_headers(),
         json={"initializeUploadRequest": {"owner": _li_author()}},
-        timeout=60,
+        timeout=(2, 7),
     )
     r.raise_for_status()  # raises requests.HTTPError on 4xx/5xx
     value = r.json()["value"]
@@ -637,7 +665,7 @@ def upload_image(path):
         value["uploadUrl"],
         data=Path(path).read_bytes(),
         headers={"Authorization": f"Bearer {_li_token()}"},
-        timeout=120,
+        timeout=(2, 10),
     )
     up.raise_for_status()  # raises requests.HTTPError on 4xx/5xx
     return value["image"]  # returns the LinkedIn image URN (e.g. "urn:li:image:...")
@@ -654,7 +682,7 @@ def publish(text, image_urn, alt):
     }
     if image_urn:
         body["content"] = {"media": {"id": image_urn, "altText": alt[:250]}}
-    r = requests.post("https://api.linkedin.com/rest/posts", headers=li_headers(), json=body, timeout=60)
+    r = requests.post("https://api.linkedin.com/rest/posts", headers=li_headers(), json=body, timeout=(2, 7))
     r.raise_for_status()  # raises requests.HTTPError on 4xx/5xx
     return r.headers.get("x-restli-id")
 
@@ -672,7 +700,7 @@ def add_first_comment(post_urn, text):
             url,
             headers=li_headers(),
             json={"actor": _li_author(), "message": {"text": text}},
-            timeout=60,
+            timeout=(2, 7),
         )
         r.raise_for_status()
         print("First comment added.")
@@ -747,13 +775,39 @@ def remind_first_hour(post_id):
             print("Warning: could not send phone reminder.")
 
 def preflight():
-    r = requests.get("https://api.linkedin.com/v2/userinfo", headers={"Authorization": f"Bearer {_li_token()}"}, timeout=20)
+    if not (_li_token() and _li_author()):
+        raise RuntimeError("Set LINKEDIN_TOKEN and LINKEDIN_AUTHOR before publishing.")
+    expiry = os.getenv("LINKEDIN_TOKEN_EXPIRES_AT")
+    if expiry:
+        try:
+            expires_at = datetime.fromisoformat(expiry)
+            if expires_at.tzinfo is None:
+                raise ValueError
+        except ValueError:
+            raise RuntimeError("Set LINKEDIN_TOKEN_EXPIRES_AT to an ISO timestamp with a timezone.") from None
+        remaining = expires_at - datetime.now(timezone.utc)
+        if remaining <= timedelta():
+            raise RuntimeError("LinkedIn token expired. Run get_token.py and update the repository secrets.")
+        if remaining <= timedelta(days=7):
+            print("::warning::LinkedIn token expires within seven days. Reauthorize with get_token.py.")
+    try:
+        r = requests.get("https://api.linkedin.com/v2/userinfo",
+                         headers={"Authorization": f"Bearer {_li_token()}"},
+                         timeout=(1, 3), allow_redirects=False)
+    except requests.RequestException:
+        raise RuntimeError("LinkedIn authentication endpoint was unreachable. Retry later.") from None
     if r.status_code == 401:
-        raise RuntimeError("token expired, run get_token.py")
-    r.raise_for_status()
-    sub = r.json().get("sub")
-    if _li_author() != f"urn:li:person:{sub}":
-        raise RuntimeError(f"Author mismatch. Token sub: {sub}")
+        raise RuntimeError("LinkedIn token expired or was revoked. Run get_token.py and update the repository secrets.")
+    if r.status_code == 403:
+        raise RuntimeError("LinkedIn denied UserInfo access. Check the app's OpenID Connect permissions and reauthorize.")
+    if r.status_code != 200:
+        raise RuntimeError(f"LinkedIn authentication endpoint returned HTTP {r.status_code}.")
+    try:
+        sub = r.json().get("sub")
+    except (ValueError, AttributeError):
+        sub = None
+    if not sub or _li_author() != f"urn:li:person:{sub}":
+        raise RuntimeError("LINKEDIN_AUTHOR does not match the authorized member.")
 
 def record_preview_history(path, article):
     try:
@@ -779,10 +833,16 @@ def _is_usable_article(article):
     return bool(title) and len(summary) >= 15
 
 IST = timezone(timedelta(hours=5, minutes=30))
+_stage_seconds = {}
+_run_started = None
 
 
 def write_run_report(status, **details):
-    report = {"timestamp_ist": datetime.now(IST).isoformat(), "status": status, **details}
+    seconds = dict(_stage_seconds)
+    if _run_started is not None:
+        seconds["total"] = time.monotonic() - _run_started
+    report = {"timestamp_ist": datetime.now(IST).isoformat(), "status": status,
+              "seconds": seconds, **details}
     Path("run-report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -790,12 +850,15 @@ def save_reservation(path, day):
     with path.open("x", encoding="utf-8") as reservation:
         reservation.write(day)
     if os.getenv("GITHUB_ACTIONS") == "true":
-        subprocess.run(["git", "add", "--", str(path)], check=True)
-        subprocess.run(["git", "commit", "-m", "Reserve LinkedIn publishing date"], check=True)
-        subprocess.run(["git", "push", "origin", "HEAD"], check=True)
+        subprocess.run(["git", "add", "--", str(path), HISTORY], check=True, timeout=5)
+        subprocess.run(["git", "commit", "-m", "Reserve LinkedIn publishing date"], check=True, timeout=5)
+        subprocess.run(["git", "push", "origin", "HEAD"], check=True, timeout=15)
 
 
 def main():
+    global _run_started
+    _run_started = time.monotonic()
+    _stage_seconds.clear()
     # Special CLI flag: wipe preview history so dry-run treats all stories as unseen
     if "--reset-preview" in sys.argv:
         if os.path.exists(PREVIEW_HISTORY):
@@ -812,13 +875,25 @@ def main():
     history_file = PREVIEW_HISTORY if is_dry_run() else HISTORY
 
     # STEP 1: Fetch and rank trending AI stories (filters out already-posted links)
-    guarded = os.getenv("DAILY_PUBLISH_GUARD") == "1" and not is_dry_run()
+    guarded = not is_dry_run()
+    if guarded:
+        started = time.monotonic()
+        try:
+            preflight()
+        except RuntimeError as e:
+            _stage_seconds["authentication"] = time.monotonic() - started
+            write_run_report("authentication_failed", error=str(e))
+            print(f"::error::{e}")
+            return 1
+        _stage_seconds["authentication"] = time.monotonic() - started
     day = datetime.now(IST).date().isoformat()
     reservation = Path(f".linkedin-publish-{day}")
     if guarded and reservation.exists():
         write_run_report("already_reserved")
         return 0
+    started = time.monotonic()
     ranked = get_trending(history_file)
+    _stage_seconds["rss_and_ranking"] = time.monotonic() - started
     write_run_report("ranking_complete", candidates=len(ranked))
     if not ranked:
         print("OUTCOME: No eligible articles found.")
@@ -830,19 +905,24 @@ def main():
         print(f"Best score {ranked[0]['score']} is below MIN_SCORE={min_score}. Skipping today.")
         print("OUTCOME: No eligible articles found.")
         return 0
+    eligible = ranked
+    if os.getenv("REQUIRE_CORROBORATION") == "1":
+        eligible = [candidate for candidate in ranked if candidate.get("corroborated")]
+        if not eligible:
+            write_run_report("no_corroborated_story", candidate_count=len(ranked))
+            print("OUTCOME: No corroborated article found.")
+            return 0
 
     # STEP 3 & 4: Enrich and try up to CANDIDATE_LIMIT candidates until one succeeds
     article = None
     text = None
     image_prompt = None
-    for idx, candidate in enumerate(ranked[:CANDIDATE_LIMIT], start=1):
+    started = time.monotonic()
+    for idx, candidate in enumerate(eligible[:CANDIDATE_LIMIT], start=1):
         if candidate["score"] < min_score:
             break
         source = urlsplit(candidate["link"])
         if source.scheme not in ("http", "https") or not source.hostname:
-            continue
-        if os.getenv("REQUIRE_CORROBORATION") == "1" and not candidate.get("corroborated"):
-            print(f"Candidate {idx} skipped: insufficient independent coverage.")
             continue
         try:
             enriched = enrich(candidate)
@@ -859,12 +939,15 @@ def main():
             article = enriched
             break
         except Exception as e:
-            print(f"Candidate {idx} failed content generation ({type(e).__name__}: {e}). Trying next...")
+            print(f"Candidate {idx} failed content generation ({type(e).__name__}). Trying next...")
 
     if article is None or text is None:
+        _stage_seconds["draft"] = time.monotonic() - started
+        write_run_report("generation_failed", candidate_count=len(ranked))
         print("OUTCOME: All candidate articles failed. Nothing will be published.")
         return 1
 
+    _stage_seconds["draft"] = time.monotonic() - started
     source_line = f"Source: {article['link']}"  # will be posted as a comment, not in the body
     with_image = use_image_today()               # True/False based on IMAGE_MODE setting
 
@@ -877,10 +960,15 @@ def main():
     if with_image:
         try:
             captions = write_poster_captions(article) if poster_style() in ("story", "meme") else None
+            if os.getenv("REQUIRE_MEME_CONCEPT") == "1" and poster_style() == "meme" and captions is None:
+                raise ValueError("No qualified meme or sensitive-story editorial concept")
+            started = time.monotonic()
             img_path = make_poster(article, image_prompt, captions=captions)
+            _stage_seconds["image"] = time.monotonic() - started
         except Exception as e:
-            print(f"OUTCOME: Image generation failed ({type(e).__name__}: {e}).")
-            raise
+            write_run_report("image_failed", error=type(e).__name__)
+            print(f"OUTCOME: Image generation failed ({type(e).__name__}).")
+            return 1
 
     # STEP 6: Always write preview.txt so dry-run and live runs both leave an artifact
     preview = text + (f"\n\n[FIRST COMMENT]\n{source_line}" if source_in_comment() else "")
@@ -907,43 +995,42 @@ def main():
 
     # STEP 8 & 9: Validate LinkedIn credentials, image integrity, and verify token/author (preflight check)
     try:
-        if not (_li_token() and _li_author()):
-            raise RuntimeError("LINKEDIN_TOKEN and LINKEDIN_AUTHOR are required to post")
         if with_image and (not img_path or not os.path.exists(img_path) or os.path.getsize(img_path) < 10_240):
             raise RuntimeError(f"Image file missing or smaller than 10 KB: {img_path!r}")
-        preflight()
     except Exception as e:
         print(f"OUTCOME: LinkedIn authentication or image check failed ({type(e).__name__}: {e}).")
         raise
 
     # STEP 10: Record the article as posted BEFORE publishing
     # (so if LinkedIn times out, we don't accidentally double-post on retry)
-    if guarded:
-        save_reservation(reservation, day)
-    record_posted(HISTORY, article)
     try:
-        # STEP 11: Upload image and publish the post to LinkedIn
-        img_urn = upload_image(img_path) if with_image else None  # get LinkedIn image URN
+        img_urn = upload_image(img_path) if with_image else None
+    except requests.RequestException as e:
+        write_run_report("image_upload_failed", error=type(e).__name__)
+        raise type(e)("LinkedIn image upload failed before post creation.") from None
+    record_posted(HISTORY, article)
+    save_reservation(reservation, day)
+    try:
         post_id = publish(text, img_urn, poster_alt(captions, article))  # create the post
         if not post_id:
             raise requests.exceptions.RequestException("LinkedIn did not return a post ID")
         print("Posted:", post_id)
     except requests.exceptions.HTTPError as e:
-        # LinkedIn returned a 4xx/5xx: the post definitely did NOT go through.
-        # Roll back the history record so we can retry next time.
-        unrecord_posted(HISTORY, article)
-        if guarded and e.response is not None and 400 <= e.response.status_code < 500:
-            reservation.unlink()
-        write_run_report("linkedin_http_error", **details)
-        print(f"OUTCOME: LinkedIn upload or publishing failed ({type(e).__name__}: {e}).")
-        raise
+        status = e.response.status_code if e.response is not None else None
+        rejected = status in (400, 401, 403, 404, 413, 422, 429)
+        if rejected:
+            unrecord_posted(HISTORY, article)
+            reservation.unlink(missing_ok=True)
+        write_run_report("publication_rejected" if rejected else "publication_unconfirmed",
+                         http_status=status, **details)
+        raise requests.exceptions.HTTPError(f"LinkedIn publish failed (HTTP {status or 'unknown'}).") from None
     except requests.exceptions.RequestException as e:
         write_run_report("publication_unconfirmed", **details)
         # Timeout / connection error: the post MAY have gone through.
         # Keep the history record to avoid a duplicate post.
         print("Warning: post may have gone through (network error). Record kept.")
-        print(f"OUTCOME: LinkedIn upload or publishing failed ({type(e).__name__}: {e}).")
-        raise
+        error_type = type(e) if isinstance(e, (requests.Timeout, requests.ConnectionError)) else requests.RequestException
+        raise error_type("LinkedIn publication could not be confirmed.") from None
 
     # STEP 12: Post the source link as the first comment (better reach than link in body)
     if source_in_comment():

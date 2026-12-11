@@ -263,6 +263,7 @@ class PipelineEdgeCaseTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"DRY_RUN": "0"}, clear=False),
             patch.object(post, "get_trending", return_value=[]),
+            patch.object(post, "preflight"),
         ):
             rc = post.main()
             self.assertEqual(rc, 0)
@@ -277,6 +278,7 @@ class PipelineEdgeCaseTests(unittest.TestCase):
             patch.object(post, "enrich", return_value=article),
             patch.object(post, "write_post_with_retry", return_value=("Post body " + "x" * 100, "prompt")),
             patch.object(post, "preflight"),
+            patch.object(post, "save_reservation"),
             patch.object(post, "record_posted") as rec,
             patch.object(post, "publish", return_value="urn:li:share:123") as pub,
             patch.object(post, "add_first_comment"),
@@ -294,16 +296,16 @@ class PipelineEdgeCaseTests(unittest.TestCase):
         article = {"title": "Live AI story", "summary": "Detailed summary " * 10, "link": "https://example.com/live", "score": 9.0}
         with (
             patch.dict(os.environ, {"DRY_RUN": "0", "IMAGE_MODE": "never", "LINKEDIN_TOKEN": "", "LINKEDIN_AUTHOR": ""}, clear=False),
-            patch.object(post, "get_trending", return_value=[article]),
+            patch.object(post, "get_trending", return_value=[article]) as fetch,
             patch.object(post, "enrich", return_value=article),
             patch.object(post, "write_post_with_retry", return_value=("Post body " + "x" * 100, "prompt")),
             patch.object(post, "publish") as pub,
         ):
-            with self.assertRaises(RuntimeError):
-                post.main()
+            self.assertEqual(post.main(), 1)
+            fetch.assert_not_called()
             pub.assert_not_called()
 
-    def test_linkedin_publish_http_error_rolls_back_and_returns_nonzero(self):
+    def test_linkedin_ambiguous_http_error_retains_history(self):
         import requests
         import post
 
@@ -314,6 +316,7 @@ class PipelineEdgeCaseTests(unittest.TestCase):
             patch.object(post, "enrich", return_value=article),
             patch.object(post, "write_post_with_retry", return_value=("Post body " + "x" * 100, "prompt")),
             patch.object(post, "preflight"),
+            patch.object(post, "save_reservation"),
             patch.object(post, "record_posted") as rec,
             patch.object(post, "unrecord_posted") as unrec,
             patch.object(post, "publish", side_effect=requests.exceptions.HTTPError("500")),
@@ -321,7 +324,7 @@ class PipelineEdgeCaseTests(unittest.TestCase):
             with self.assertRaises(requests.exceptions.HTTPError):
                 post.main()
             rec.assert_called_once()
-            unrec.assert_called_once()
+            unrec.assert_not_called()
 
 
 if __name__ == "__main__":
