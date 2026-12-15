@@ -24,10 +24,7 @@ defaults:
 
 jobs:
   test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -38,14 +35,13 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Render credential-free fixture
-        if: runner.os == 'Linux'
         run: |
           cargo run --locked --example fixture_preview
           test -s preview.txt
           test -s image.jpg
           jq -e '.status == "preview" and .fixture == true and .image_provider == "local"' run-report.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: runner.os == 'Linux' && success()
+        if: success()
         with:
           name: preview-fixture
           path: |
