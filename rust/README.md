@@ -16,7 +16,7 @@ Set GROQ_API_KEY, GEMINI_API_KEY, CF_ACCOUNT_ID and CF_API_TOKEN locally or in r
 
 The JPEG uses a 1080 × 1350 portrait layout. It includes the article date, headline, short explainer, illustration, punchline or neutral takeaway, two factual details, and publisher credit. The renderer measures line widths and heights before writing the JPEG.
 
-The caption and poster copy share one structured text response. The report records each provider attempt, elapsed time, and HTTP, timeout, JSON, or validation failure without recording raw model responses. A push to `codex/rust-migration` runs tests and a credential-free `preview-fixture` artifact. Run a hosted preview through manual dispatch or push the revision to the dedicated `codex/rust-preview-auto` or `codex/rust-preview-gemini` branch to opt into one provider check.
+The caption and poster copy share one structured text response. The report records each provider attempt, elapsed time, and HTTP, timeout, JSON, or validation failure without recording raw model responses. An ordinary push to `codex/rust-migration` runs tests and generates the credential-free `preview-fixture` artifact. To run one hosted dry run on the same branch, include `[rust-preview]` in the message of the latest commit in the push. Dedicated preview branches also opt into provider checks. GitHub's manual dispatch menu requires the workflow on the default branch.
 
 ## On-demand dry run
 

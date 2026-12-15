@@ -7,12 +7,6 @@ use serde::Serialize;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z0-9][a-z0-9.\-]{2,}").unwrap());
-static AI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(ai|ml|llm|gpt|model|artificial intelligence|machine learning|deep learning|neural|openai|deepmind|anthropic)\b").unwrap()
-});
-static BUILDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(releases?|released|open-source|open weights|model weights|benchmarks?|framework|agents?|agentic|fine-tun\w*|dataset|developer tools|inference|sdk|api|research paper|model launch|speedup|architecture)\b").unwrap()
-});
 static MARKETING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(customer\s+stor(?:y|ies)|case\s+stud(?:y|ies)|how\s+.{0,80}\b(?:cuts?|cutting|turns?|turning|saves?|saving)\b)").unwrap()
 });
@@ -154,13 +148,6 @@ pub fn rank(mut articles: Vec<Article>) -> Vec<Article> {
         if articles[index].summary.len() < 60 {
             articles[index].score -= 2.0;
         }
-        let story = format!("{} {}", articles[index].title, articles[index].summary);
-        if !AI.is_match(&story) {
-            articles[index].score -= 2.0;
-        }
-        if BUILDER.is_match(&story) {
-            articles[index].score += 1.5;
-        }
         if MARKETING.is_match(&articles[index].title) {
             articles[index].score -= 2.5;
         }
@@ -201,6 +188,30 @@ pub async fn collect(client: &Client, hours: i64) -> Vec<Article> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn well_covered_non_ai_tech_news_can_outrank_ai_news() {
+        let entry = |title: &str, publisher: &str| Article {
+            title: title.into(),
+            link: format!("https://{publisher}/article"),
+            publisher: publisher.into(),
+            summary: "This fixture represents a detailed and independently reported update.".into(),
+            published_at: Utc::now(),
+            score: 4.0,
+            corroborated: false,
+        };
+        let software = "Linux desktop release adds native monitor calibration";
+        let ranked = rank(vec![
+            entry(
+                "A new AI model release promises faster inference",
+                "tech.example",
+            ),
+            entry(software, "first.example"),
+            entry(software, "second.example"),
+        ]);
+        assert_eq!(ranked[0].title, software);
+        assert!(ranked[0].corroborated);
+    }
     #[test]
     fn normalization_retains_meaningful_query_fields() {
         assert_eq!(

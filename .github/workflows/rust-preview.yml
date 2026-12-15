@@ -54,7 +54,12 @@ jobs:
             rust/image.jpg
             rust/run-report.json
   hosted-preview:
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || github.ref_name == 'codex/rust-preview-auto' || github.ref_name == 'codex/rust-preview-gemini' }}
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        || github.ref_name == 'codex/rust-preview-auto'
+        || github.ref_name == 'codex/rust-preview-gemini'
+        || (github.event_name == 'push' && github.ref_name == 'codex/rust-migration'
+          && contains(github.event.head_commit.message, '[rust-preview]')) }}
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20

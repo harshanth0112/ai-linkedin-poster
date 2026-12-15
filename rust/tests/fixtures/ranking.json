@@ -7,5 +7,5 @@
   ],
   "expected_first": "https://a.example/ai",
   "expected_corroborated": true,
-  "expected_first_score": 9.25
+  "expected_first_score": 7.75
 }

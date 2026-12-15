@@ -22,7 +22,7 @@ struct Fixture {
 }
 
 #[test]
-fn matches_python_top_story_and_coverage_fixture() {
+fn preserves_top_story_and_coverage_with_topic_neutral_scoring() {
     let fixture: Fixture = serde_json::from_str(include_str!("fixtures/ranking.json")).unwrap();
     let articles = fixture
         .articles
