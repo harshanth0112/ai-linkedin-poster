@@ -8,3 +8,4 @@ __pycache__/
 *.pyc
 *.local
 run-report.json
+/rust/target/

@@ -1,0 +1,148 @@
+name: Rust LinkedIn Preview
+
+on:
+  push:
+    branches: [main, codex/rust-migration, codex/rust-preview-auto, codex/rust-preview-gemini]
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Checked = preview only; unchecked = publish from default branch only
+        type: boolean
+        required: true
+        default: true
+      text_provider:
+        description: Text provider for a hosted preview
+        type: choice
+        options: [auto, groq, gemini]
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-poster-preview-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Render credential-free fixture
+        run: |
+          cargo run --locked --example fixture_preview
+          test -s preview.txt
+          test -s image.jpg
+          jq -e '.status == "preview" and .fixture == true and .image_provider == "local"' run-report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success()
+        with:
+          name: preview-fixture
+          path: |
+            rust/preview.txt
+            rust/image.jpg
+            rust/run-report.json
+  hosted-preview:
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        || github.ref_name == 'codex/rust-preview-auto'
+        || github.ref_name == 'codex/rust-preview-gemini'
+        || (github.event_name == 'push' && github.ref_name == 'codex/rust-migration'
+          && contains(github.event.head_commit.message, '[rust-preview]')) }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Generate hosted preview
+        working-directory: .
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          TEXT_PROVIDER: ${{ github.ref_name == 'codex/rust-preview-gemini' && 'gemini' || inputs.text_provider || 'auto' }}
+        run: |
+          cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- preview
+          test -s preview.txt
+          test -s image.jpg
+          jq -e '.status == "preview" and (.seconds.generation | type == "number")' run-report.json
+          if [ "$TEXT_PROVIDER" != auto ]; then
+            jq -e --arg provider "$TEXT_PROVIDER" '.caption_provider == $provider and .concept_provider == $provider' run-report.json
+          else
+            jq -e '.image_provider == "cloudflare"' run-report.json
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: preview-hosted
+          path: |
+            preview.txt
+            image.jpg
+            run-report.json
+  live-publish:
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Require the default branch
+        working-directory: .
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" != "branch" ] || [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
+            echo "::error::Live Rust publishing is allowed only from the default branch ($DEFAULT_BRANCH)."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: true
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Configure publication history commits
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+      - name: Publish to LinkedIn
+        working-directory: .
+        env:
+          LINKEDIN_RUST_LIVE: "1"
+          LINKEDIN_TOKEN: ${{ secrets.LINKEDIN_TOKEN }}
+          LINKEDIN_AUTHOR: ${{ secrets.LINKEDIN_AUTHOR }}
+          LINKEDIN_TOKEN_EXPIRES_AT: ${{ secrets.LINKEDIN_TOKEN_EXPIRES_AT }}
+          LINKEDIN_VERSION: "202609"
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          TEXT_PROVIDER: ${{ inputs.text_provider || 'auto' }}
+          SOURCE_IN_COMMENT: "1"
+        run: |
+          cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- publish
+          jq -e '.status == "published" and (.seconds.total | type == "number")' run-report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: publication-run
+          path: |
+            preview.txt
+            image.jpg
+            run-report.json

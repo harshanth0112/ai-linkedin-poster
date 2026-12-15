@@ -1,17 +1,10 @@
-name: AI LinkedIn Poster
+name: AI LinkedIn Poster (Python preview only)
 
 on:
   push:
     branches:
       - codex/gemini-preview
-  schedule:
-    - cron: "30 2 * * *" # Daily at 02:30 UTC (8:00 AM IST).
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: 'Dry run (do not post, just preview)'
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -35,12 +28,10 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s . -p "test_*.py" -v
 
-  post:
+  preview:
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Set up Python
@@ -51,21 +42,12 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
           pip install -r requirements.txt
-      - name: Configure history commits
-        if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true'
-        run: |
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
       - name: Run poster
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          LINKEDIN_TOKEN: ${{ secrets.LINKEDIN_TOKEN }}
-          LINKEDIN_AUTHOR: ${{ secrets.LINKEDIN_AUTHOR }}
-          LINKEDIN_TOKEN_EXPIRES_AT: ${{ secrets.LINKEDIN_TOKEN_EXPIRES_AT }}
-          LINKEDIN_VERSION: "202609"
           NEWS_WINDOW_HOURS: "24"
           REQUIRE_CORROBORATION: "1"
           MIN_SCORE: "6.7"
@@ -77,8 +59,7 @@ jobs:
           REQUIRE_MEME_CONCEPT: "1"
           HASHTAG_COUNT: "3"         # hashtags per post (3-5)
           POSTER_FOOTER: ""          # optional small tag on the poster, e.g. "@yourname"
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}   # optional: phone reminder to reply in the first hour
-          DRY_RUN: ${{ (github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true') && 'false' || 'true' }}
+          DRY_RUN: "1"
         run: python post.py
       - name: Summarize execution
         if: always()
@@ -105,21 +86,4 @@ jobs:
             preview.txt
             image.jpg
             run-report.json
-      - name: Save posted history
-        if: always() && (github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch' && github.event.inputs.dry_run != 'true')
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add posted.json
-          git add -u
-          [ -f post_log.csv ] && git add post_log.csv || true
-
-          if git diff --staged --quiet; then
-            echo "No changes to history"
-            exit 0
-          fi
-
-          git commit -m "Update posted.json"
-          git pull --rebase origin "$GITHUB_REF_NAME"
-          git push origin HEAD
 
