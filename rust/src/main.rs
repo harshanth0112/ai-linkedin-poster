@@ -92,7 +92,7 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
                 && (env::var("REQUIRE_CORROBORATION").as_deref() == Ok("0") || article.corroborated)
                 && !state::already_posted(article, &history)
         })
-        .take(8)
+        .take(2)
         .peekable();
     if eligible.peek().is_none() {
         return Ok("no_eligible_story");
@@ -101,18 +101,17 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
     let draft_started = Instant::now();
     let mut selected = None;
     for article in eligible {
-        if let Ok(caption) = generator.caption(&article).await {
-            selected = Some((article, caption));
+        if let Ok(draft) = generator.draft(&article).await {
+            selected = Some((article, draft));
             break;
         }
     }
-    report.stage("draft", draft_started);
-    let (article, caption) = selected.context("no eligible article produced a valid caption")?;
+    report.stage("generation", draft_started);
+    report.value["generation_attempts"] = json!(generator.diagnostics);
+    let (article, draft) =
+        selected.context("no eligible article produced a valid caption and poster bundle")?;
     report.value["caption_provider"] = json!(generator.last_provider);
-    let concept_started = Instant::now();
-    let concept = generator.concept(&article).await;
-    report.stage("meme_concept", concept_started);
-    let concept = concept?;
+    let concept = draft.poster;
     report.value["concept_provider"] = json!(generator.last_provider);
     let image_started = Instant::now();
     let image_path = Path::new("image.jpg");
@@ -120,9 +119,9 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
     report.stage("image", image_started);
     let comment = env::var("SOURCE_IN_COMMENT").as_deref() != Ok("0");
     let text = if comment {
-        caption.post
+        draft.post
     } else {
-        format!("{}\n\n{}", caption.post, article.link)
+        format!("{}\n\n{}", draft.post, article.link)
     };
     let preview = if comment {
         format!("{text}\n\n[FIRST COMMENT]\nSource: {}", article.link)

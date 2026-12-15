@@ -16,6 +16,8 @@ Set GROQ_API_KEY, GEMINI_API_KEY, CF_ACCOUNT_ID and CF_API_TOKEN locally or in r
 
 The JPEG uses a 1080 × 1350 portrait layout. It includes the article date, headline, short explainer, illustration, punchline or neutral takeaway, two factual details, and publisher credit. The renderer measures line widths and heights before writing the JPEG.
 
+The caption and poster copy share one structured text response. The report records each provider attempt, elapsed time, and HTTP, timeout, JSON, or validation failure without recording raw model responses. A push to `codex/rust-migration` runs tests and a credential-free `preview-fixture` artifact. Run a hosted preview through manual dispatch or push the revision to the dedicated `codex/rust-preview-auto` or `codex/rust-preview-gemini` branch to opt into one provider check.
+
 ## Publishing and recovery
 
 Only a reviewed cutover of .github/workflows/post.yml may enable LINKEDIN_RUST_LIVE=1 in the production job. The binary also checks the Actions event, default branch, repository, and workflow identity. Give that production job the LinkedIn secrets and contents write access. Keep the existing concurrency group and 8 AM IST schedule.
