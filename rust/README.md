@@ -1,6 +1,6 @@
 # Rust migration
 
-The Rust CLI is in this directory. The existing Python production workflow remains the sole scheduled publisher. Rust uses a separate, read-only preview workflow.
+The Rust CLI is in this directory. Once merged to the default branch, its workflow owns scheduled and manually authorized publishing. The Python workflow is retained for preview-only runs.
 
 ## Local preview
 
@@ -20,17 +20,21 @@ The caption and poster copy share one structured text response. The report recor
 
 ## On-demand dry run
 
-In GitHub, open **Actions → Rust LinkedIn Preview → Run workflow**, select `codex/rust-migration`, and leave **dry_run** checked. Choose `auto`, `groq`, or `gemini` for text generation, then start the workflow. It runs the preview command only and cannot publish to LinkedIn. The run uploads `preview.txt`, `image.jpg`, and `run-report.json` as the `preview-hosted` artifact. Configure the provider secrets in repository settings first. If dry_run is unchecked, the hosted preview is skipped; CI tests and the credential-free fixture still run.
+In GitHub, open **Actions → Rust LinkedIn Preview → Run workflow**, select a branch, and leave **dry_run** checked. Choose `auto`, `groq`, or `gemini` for text generation, then start the workflow. It runs the preview command only and cannot publish to LinkedIn. The run uploads `preview.txt`, `image.jpg`, and `run-report.json` as the `preview-hosted` artifact. Configure provider secrets in repository settings first.
+
+The workflow must be merged to the default branch before it appears in the Actions menu. To publish manually, select the default branch and uncheck **dry_run**. The guarded `live-publish` job then generates and publishes a fresh qualifying post; it does not publish a previously generated local preview. Live publishing is unavailable on other branches.
+
+Before enabling live publishing, add `LINKEDIN_TOKEN`, `LINKEDIN_AUTHOR`, and the required text/image provider keys as GitHub Actions secrets. The local `.env` is ignored and is not available to GitHub Actions.
 
 The Rust preview ranks recent technology news across software and developer tools, consumer devices, chips and hardware, cloud and infrastructure, cybersecurity, technology business, and AI. Story recency, source weight, and independent coverage drive selection. The default window is the past 24 hours. The workflow can skip a day if no story qualifies.
 
 ## Publishing and recovery
 
-Only a reviewed cutover of .github/workflows/post.yml may enable LINKEDIN_RUST_LIVE=1 in the production job. The binary also checks the Actions event, default branch, repository, and workflow identity. Give that production job the LinkedIn secrets and contents write access. Keep the existing concurrency group and 8 AM IST schedule.
+The `rust-preview.yml` workflow owns the 02:30 UTC (8:00 AM IST) schedule and manual dispatch. It sets `LINKEDIN_RUST_LIVE=1` only in the `live-publish` job, which requires the default branch and runs either on schedule or on manual dispatch with **dry_run** unchecked. The binary independently checks the Actions event, default branch, repository, and exact workflow identity. Only that job receives LinkedIn secrets and contents write access. The Python workflow is preview-only and has no publishing schedule.
 
 Reservations live in .linkedin-publications on the remote default branch. A fast-forward push and remote tip verification are required for both the reserved and attempted transitions before LinkedIn post creation. Confirmed posts also update posted.json and post_log.csv. If a remote push fails or a create-post result is unclear, stop. Review the tagged runner log and LinkedIn account activity. Record confirmed along with the post ID and compatible history if the post exists. Change an attempted record to rejected only after confirming no publication occurred. Never delete uncertain state to retry a post.
 
 ## Cutover gates
 
-Require fixture parity, Ubuntu CI, a successful hosted Groq and Cloudflare preview, a forced Gemini preview, a credential-free local-image fixture, artifact review, provider timing samples, and a LinkedIn authentication check. Enable Rust only through a reviewed production workflow change. Retain Python until a separately authorized live Rust publication is verified by LinkedIn post ID and durable history. For rollback, reconcile ambiguous Rust reservations before restoring the Python step.
+Require fixture parity, Ubuntu CI, a successful hosted Groq and Cloudflare preview, a forced Gemini preview, a credential-free local-image fixture, artifact review, provider timing samples, and a LinkedIn authentication check before merging the schedule cutover. Verify the first scheduled Rust publication by LinkedIn post ID and durable history. For rollback, reconcile ambiguous Rust reservations before restoring a Python publisher.
 

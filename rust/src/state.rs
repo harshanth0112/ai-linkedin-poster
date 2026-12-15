@@ -57,14 +57,17 @@ pub fn live_branch(
     let branch = event["repository"]["default_branch"]
         .as_str()
         .context("missing default branch")?;
-    let live = name == "schedule"
-        || (name == "workflow_dispatch"
-            && (event["inputs"]["dry_run"] == "false" || event["inputs"]["dry_run"] == false));
+    let scheduled_live = name == "schedule";
+    let manual_live = name == "workflow_dispatch"
+        && (event["inputs"]["dry_run"] == "false" || event["inputs"]["dry_run"] == false);
+    let live = scheduled_live || manual_live;
+    let rust_preview_workflow =
+        workflow == format!("{repository}/.github/workflows/rust-preview.yml@{reference}");
     anyhow::ensure!(
         live && !repository.is_empty()
             && event["repository"]["full_name"].as_str() == Some(repository)
             && reference == format!("refs/heads/{branch}")
-            && workflow == format!("{repository}/.github/workflows/post.yml@{reference}"),
+            && rust_preview_workflow,
         "publishing is restricted to the scheduled or explicitly live default-branch workflow"
     );
     Ok(branch.to_string())
@@ -403,21 +406,37 @@ mod tests {
     #[test]
     fn branch_and_dry_run_gate() {
         let event = json!({"repository":{"default_branch":"main","full_name":"owner/project"},"inputs":{"dry_run":"false"}});
-        let workflow = "owner/project/.github/workflows/post.yml@refs/heads/main";
+        let python_workflow = "owner/project/.github/workflows/post.yml@refs/heads/main";
+        let rust_workflow = "owner/project/.github/workflows/rust-preview.yml@refs/heads/main";
         assert!(live_branch(
             &event,
             "workflow_dispatch",
             "refs/heads/branch",
-            workflow,
+            rust_workflow,
             "owner/project"
         )
         .is_err());
-        assert!(live_branch(&event, "push", "refs/heads/main", workflow, "owner/project").is_err());
+        assert!(live_branch(
+            &event,
+            "push",
+            "refs/heads/main",
+            rust_workflow,
+            "owner/project"
+        )
+        .is_err());
         assert!(live_branch(
             &event,
             "workflow_dispatch",
             "refs/heads/main",
-            workflow,
+            python_workflow,
+            "owner/project"
+        )
+        .is_err());
+        assert!(live_branch(
+            &event,
+            "workflow_dispatch",
+            "refs/heads/main",
+            rust_workflow,
             "owner/project"
         )
         .is_ok());
@@ -425,16 +444,41 @@ mod tests {
             &event,
             "schedule",
             "refs/heads/main",
-            workflow,
+            rust_workflow,
             "owner/project"
         )
         .is_ok());
+        assert!(live_branch(
+            &event,
+            "schedule",
+            "refs/heads/main",
+            python_workflow,
+            "owner/project"
+        )
+        .is_err());
+        let bool_false = json!({"repository":{"default_branch":"main","full_name":"owner/project"},"inputs":{"dry_run":false}});
+        assert!(live_branch(
+            &bool_false,
+            "workflow_dispatch",
+            "refs/heads/main",
+            rust_workflow,
+            "owner/project"
+        )
+        .is_ok());
+        assert!(live_branch(
+            &event,
+            "workflow_dispatch",
+            "refs/heads/main",
+            rust_workflow,
+            "owner/other"
+        )
+        .is_err());
         let preview = json!({"repository":{"default_branch":"main","full_name":"owner/project"},"inputs":{"dry_run":"true"}});
         assert!(live_branch(
             &preview,
             "workflow_dispatch",
             "refs/heads/main",
-            workflow,
+            rust_workflow,
             "owner/project"
         )
         .is_err());

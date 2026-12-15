@@ -1,6 +1,6 @@
 # 🤖 AI LinkedIn Poster
 
-An automated pipeline that picks the **most trending AI news story** from 20+ RSS feeds every morning, writes a professional LinkedIn post with an LLM, generates a matching poster image, and publishes everything to LinkedIn — all without touching a keyboard.
+An automated pipeline that selects recent technology news, drafts a LinkedIn post, and creates a matching poster image. After the Rust workflow is merged to the default branch, it owns scheduled and manually authorized publishing; the Python workflow remains preview-only.
 
 Runs daily on a GitHub Actions cron job. Free to operate (uses free-tier APIs).
 
@@ -22,18 +22,14 @@ Runs daily on a GitHub Actions cron job. Free to operate (uses free-tier APIs).
 ## 🏗️ Architecture
 
 ```
-GitHub Actions cron (daily 02:30 UTC)
-        │
-        ▼
-   trending.py          ← fetches & ranks 20+ AI RSS feeds in parallel
-        │                 scores: weight × recency × coverage × HN buzz
-        ▼
-    post.py             ← calls LLM, validates output, publishes
-    ├── gemini_helper.py   LLM: Groq → Gemini fallback
-    ├── poster_helper.py   image bridge
-    │       └── image_helper.py → thumb.py
-    │               image: Cloudflare → Pillow
-    └── posted.json     deduplication history (committed after each live post)
+GitHub Actions: Rust workflow
+  ├── daily schedule (02:30 UTC) / manual dry_run
+  ├── rust/src/news.rs       fetches and ranks recent technology feeds
+  ├── rust/src/generation.rs drafts the post and poster
+  ├── rust/src/render.rs     creates the image
+  └── rust/src/state.rs      guards publication and records history
+
+Python workflow: tests and preview only
 ```
 
 ### Module map
@@ -165,11 +161,11 @@ Go to **Settings → Secrets → Actions** and add:
 
 ### Manual dry-run dispatch
 
-In **Actions → AI LinkedIn Poster → Run workflow**, set `dry_run: true`. The preview is uploaded as a workflow artifact.
+In **Actions → Rust LinkedIn Preview → Run workflow**, leave `dry_run` checked and select a branch. The preview artifacts are uploaded with the workflow run.
 
 ### Schedule
 
-Runs daily at **02:30 UTC (8:00 AM IST)**. Edit `cron` in `post.yml` to change the time.
+Rust publishes daily at **02:30 UTC (8:00 AM IST)** after the workflow is merged to the default branch. Edit the schedule in `.github/workflows/rust-preview.yml` to change the time. The Python workflow is preview-only.
 
 Local preview in PowerShell
 
@@ -179,7 +175,7 @@ $env:NEWS_WINDOW_HOURS = "24"
 python post.py
 ```
 
-Review `preview.txt`, `image.jpg`, and `run-report.json`. The Actions job uploads available outputs as artifacts. Runs dispatched on feature branches use preview mode. The default branch can publish on schedule or through manual dispatch with dry run cleared. See the secrets table above for provider and LinkedIn setup.
+Review `preview.txt`, `image.jpg`, and `run-report.json`. The Actions job uploads available outputs as artifacts. To publish manually, choose the default branch and uncheck `dry_run`; the workflow creates a fresh qualifying post. Runs from other branches remain preview-only. See the secrets table above for provider and LinkedIn setup.
 
 If publication is uncertain, inspect the Actions log and LinkedIn activity before clearing the date reservation. A reservation intentionally blocks another publishing attempt for that IST date.
 
