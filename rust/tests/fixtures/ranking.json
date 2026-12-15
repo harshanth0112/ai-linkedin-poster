@@ -1,0 +1,11 @@
+{
+  "now": "2026-12-15T08:00:00Z",
+  "articles": [
+    {"title":"Nvidia releases open weights for cloud inference","link":"https://a.example/ai","publisher":"a.example","summary":"Nvidia announced model weights for cloud inference and described the supported deployment workflow.","published_at":"2026-12-15T06:00:00Z","weight":3.0},
+    {"title":"Nvidia releases open weights for cloud inference","link":"https://b.example/release","publisher":"b.example","summary":"The release makes model weights available for a cloud inference workflow, according to coverage.","published_at":"2026-12-15T05:00:00Z","weight":2.4},
+    {"title":"Customer story: how the retailer saves money","link":"https://c.example/customer","publisher":"c.example","summary":"A customer case study about retail promotions and recurring shopping discounts.","published_at":"2026-12-15T07:00:00Z","weight":3.0}
+  ],
+  "expected_first": "https://a.example/ai",
+  "expected_corroborated": true,
+  "expected_first_score": 9.25
+}
