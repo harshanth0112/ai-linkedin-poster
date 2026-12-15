@@ -5,6 +5,11 @@ on:
     branches: [codex/rust-migration, codex/rust-preview-auto, codex/rust-preview-gemini]
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: Generate a preview only; never publish to LinkedIn
+        type: boolean
+        required: true
+        default: true
       text_provider:
         description: Text provider for a hosted preview
         type: choice
@@ -49,7 +54,7 @@ jobs:
             rust/image.jpg
             rust/run-report.json
   hosted-preview:
-    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'codex/rust-preview-auto' || github.ref_name == 'codex/rust-preview-gemini'
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || github.ref_name == 'codex/rust-preview-auto' || github.ref_name == 'codex/rust-preview-gemini' }}
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20

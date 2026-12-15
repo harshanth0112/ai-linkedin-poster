@@ -18,6 +18,12 @@ The JPEG uses a 1080 × 1350 portrait layout. It includes the article date, head
 
 The caption and poster copy share one structured text response. The report records each provider attempt, elapsed time, and HTTP, timeout, JSON, or validation failure without recording raw model responses. A push to `codex/rust-migration` runs tests and a credential-free `preview-fixture` artifact. Run a hosted preview through manual dispatch or push the revision to the dedicated `codex/rust-preview-auto` or `codex/rust-preview-gemini` branch to opt into one provider check.
 
+## On-demand dry run
+
+In GitHub, open **Actions → Rust LinkedIn Preview → Run workflow**, select `codex/rust-migration`, and leave **dry_run** checked. Choose `auto`, `groq`, or `gemini` for text generation, then start the workflow. It runs the preview command only and cannot publish to LinkedIn. The run uploads `preview.txt`, `image.jpg`, and `run-report.json` as the `preview-hosted` artifact. Configure the provider secrets in repository settings first. If dry_run is unchecked, the hosted preview is skipped; CI tests and the credential-free fixture still run.
+
+The Rust preview ranks recent technology news across software and developer tools, consumer devices, chips and hardware, cloud and infrastructure, cybersecurity, technology business, and AI. Story recency, source weight, and independent coverage drive selection. The default window is the past 24 hours. The workflow can skip a day if no story qualifies.
+
 ## Publishing and recovery
 
 Only a reviewed cutover of .github/workflows/post.yml may enable LINKEDIN_RUST_LIVE=1 in the production job. The binary also checks the Actions event, default branch, repository, and workflow identity. Give that production job the LinkedIn secrets and contents write access. Keep the existing concurrency group and 8 AM IST schedule.
@@ -26,5 +32,5 @@ Reservations live in .linkedin-publications on the remote default branch. A fast
 
 ## Cutover gates
 
-Require fixture parity, Windows and Ubuntu CI, a successful hosted Groq and Cloudflare preview, forced Gemini and local-image runs, artifact review, provider timing samples, and a LinkedIn authentication check. Enable Rust only through a reviewed production workflow change. Retain Python until a separately authorized live Rust publication is verified by LinkedIn post ID and durable history. For rollback, reconcile ambiguous Rust reservations before restoring the Python step.
+Require fixture parity, Ubuntu CI, a successful hosted Groq and Cloudflare preview, a forced Gemini preview, a credential-free local-image fixture, artifact review, provider timing samples, and a LinkedIn authentication check. Enable Rust only through a reviewed production workflow change. Retain Python until a separately authorized live Rust publication is verified by LinkedIn post ID and durable history. For rollback, reconcile ambiguous Rust reservations before restoring the Python step.
 
