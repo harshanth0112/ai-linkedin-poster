@@ -83,7 +83,7 @@ impl<'a> Generator<'a> {
             last_provider: None,
             diagnostics: Vec::new(),
             client,
-            deadline: Instant::now() + Duration::from_secs(25),
+            deadline: Instant::now() + Duration::from_secs(45),
             blocked: HashMap::new(),
             unavailable: HashSet::new(),
             groq_available: None,
@@ -110,8 +110,8 @@ impl<'a> Generator<'a> {
         let started = Instant::now();
         let limit = match (provider, model) {
             (_, "catalog") => 3,
-            ("Gemini", _) => 12,
-            _ => 7,
+            ("Gemini", _) => 20,
+            _ => 8,
         };
         match request
             .timeout(budget.min(Duration::from_secs(limit)))
@@ -422,12 +422,10 @@ fn decode_draft<T: DeserializeOwned>(
     text: Option<&str>,
     validate: &impl Fn(&T) -> Check,
 ) -> std::result::Result<T, (&'static str, Option<String>)> {
-    let text = text
-        .filter(|text| !text.trim().is_empty())
-        .ok_or((
-            "empty_model_output",
-            Some("return a non-empty JSON object matching the supplied schema".into()),
-        ))?;
+    let text = text.filter(|text| !text.trim().is_empty()).ok_or((
+        "empty_model_output",
+        Some("return a non-empty JSON object matching the supplied schema".into()),
+    ))?;
     let parsed: Value = serde_json::from_str(text).map_err(|_| {
         (
             "invalid_model_json",

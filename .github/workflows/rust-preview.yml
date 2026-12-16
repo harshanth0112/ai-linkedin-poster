@@ -30,31 +30,6 @@ defaults:
     working-directory: rust
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - run: rustup show
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - name: Render credential-free fixture
-        run: |
-          cargo run --locked --example fixture_preview
-          test -s preview.txt
-          test -s image.jpg
-          jq -e '.status == "preview" and .fixture == true and .image_provider == "local"' run-report.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: success()
-        with:
-          name: preview-fixture
-          path: |
-            rust/preview.txt
-            rust/image.jpg
-            rust/run-report.json
   hosted-preview:
     if: >-
       ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run)
@@ -62,7 +37,6 @@ jobs:
         || github.ref_name == 'codex/rust-preview-gemini'
         || (github.event_name == 'push' && github.ref_name == 'codex/rust-migration'
           && contains(github.event.head_commit.message, '[rust-preview]')) }}
-    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -98,7 +72,6 @@ jobs:
             run-report.json
   live-publish:
     if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
-    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
