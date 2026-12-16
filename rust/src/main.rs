@@ -192,7 +192,7 @@ async fn main() -> Result<()> {
     let client = Client::builder()
         .user_agent("AI LinkedIn Poster/0.1")
         .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     match Cli::parse().command {
