@@ -95,12 +95,7 @@ impl<'a> LinkedIn<'a> {
         )
         .map_err(|_| anyhow::anyhow!("invalid upload URL"))?;
         anyhow::ensure!(
-            target.scheme() == "https"
-                && target.username().is_empty()
-                && target.password().is_none()
-                && target
-                    .host_str()
-                    .is_some_and(|h| h == "licdn.com" || h.ends_with(".licdn.com")),
+            valid_upload_url(&target),
             "unexpected LinkedIn media upload host"
         );
         let id = body["value"]["image"]
@@ -171,6 +166,43 @@ impl<'a> LinkedIn<'a> {
             .await;
         if !result.is_ok_and(|response| response.status().is_success()) {
             eprintln!("Published successfully but could not add source comment");
+        }
+    }
+}
+
+fn valid_upload_url(target: &Url) -> bool {
+    target.scheme() == "https"
+        && target.username().is_empty()
+        && target.password().is_none()
+        && target.port().is_none()
+        && target.fragment().is_none()
+        && target.host_str().is_some_and(|host| {
+            (host == "www.linkedin.com" && target.path().starts_with("/dms-uploads/"))
+                || host == "licdn.com"
+                || host.ends_with(".licdn.com")
+        })
+}
+
+#[cfg(test)]
+mod upload_url_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_documented_linkedin_upload_url_and_rejects_lookalikes() {
+        for url in [
+            "https://www.linkedin.com/dms-uploads/id/uploaded-image/0?sync=0",
+            "https://dms.licdn.com/dms-uploads/id/uploaded-image/0",
+        ] {
+            assert!(valid_upload_url(&Url::parse(url).unwrap()));
+        }
+        for url in [
+            "https://www.linkedin.com.evil.test/dms-uploads/id",
+            "https://evil.test/dms-uploads/id",
+            "http://www.linkedin.com/dms-uploads/id",
+            "https://www.linkedin.com:444/dms-uploads/id",
+            "https://www.linkedin.com/other/id",
+        ] {
+            assert!(!valid_upload_url(&Url::parse(url).unwrap()));
         }
     }
 }
