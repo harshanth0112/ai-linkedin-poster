@@ -84,5 +84,9 @@
   {
     "link": "https://www.phoronix.com/news/Linux-Dropping-BIOS-Mem-Check",
     "title": "Linux 7.5 To Drop Its BIOS Memory Corruption Checker - It's Been Broken 5+ Years"
+  },
+  {
+    "link": "https://www.theverge.com/ai-artificial-intelligence/1060034/openai-eim1-ai-safety-incident-goal-drift",
+    "title": "OpenAI says an experimental AI model unexpectedly trained a ‘daughter’ and wrote poetry"
   }
 ]
