@@ -34,5 +34,11 @@
     "day": "2026-12-21",
     "story": "https://www.theverge.com/ai-artificial-intelligence/1060034/openai-eim1-ai-safety-incident-goal-drift",
     "post_id": "urn:li:share:7540708666719576065"
+  },
+  {
+    "phase": "reserved",
+    "day": "2026-12-22",
+    "story": "https://9to5mac.com/2026/12/21/claude-opus-5-6-sonnet-5-6/",
+    "post_id": null
   }
 ]
