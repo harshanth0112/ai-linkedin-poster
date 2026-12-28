@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use linkedin_poster::{
-    generation::Generator,
+    generation::{compose_caption, Generator},
     linkedin::{self, LinkedIn, Outcome},
     news, render,
     state::{self, LiveGit, Phase},
@@ -82,19 +82,44 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
     );
     let min_score: f64 = env_number("MIN_SCORE", 6.7)?;
     anyhow::ensure!(min_score.is_finite(), "MIN_SCORE must be finite");
-    let ranked = news::collect(client, hours).await;
+    let require_corroboration = env::var("REQUIRE_CORROBORATION").as_deref() != Ok("0");
+    let (ranked, collection) = news::collect(client, hours).await;
     report.stage("rss_and_ranking", rss);
     report.value["candidate_count"] = json!(ranked.len());
-    let mut eligible = ranked
-        .into_iter()
-        .filter(|article| {
-            article.score >= min_score
-                && (env::var("REQUIRE_CORROBORATION").as_deref() == Ok("0") || article.corroborated)
-                && !state::already_posted(article, &history)
-        })
-        .take(2)
-        .peekable();
-    if eligible.peek().is_none() {
+    report.value["selection_policy"] = json!({
+        "news_window_hours": hours,
+        "min_score": min_score,
+        "require_corroboration": require_corroboration,
+        "max_generation_candidates": 2,
+    });
+    report.value["rss"] = json!(&collection);
+    println!(
+        "RSS: {} of {} feeds succeeded; {} failed; {} exceeded deadline; {} ranked stories",
+        collection.feeds_succeeded,
+        collection.feeds_configured,
+        collection.feeds_failed,
+        collection.feeds_deadline_exceeded,
+        ranked.len(),
+    );
+    if !collection.has_successful_feed() {
+        report.value["status"] = json!("rss_collection_failed");
+        anyhow::bail!("No configured RSS feed was fetched and parsed successfully");
+    }
+    let (eligible, eligibility) = news::select_eligible(
+        ranked,
+        min_score,
+        require_corroboration,
+        |article| state::already_posted(article, &history),
+    );
+    println!(
+        "Eligibility: {} below score; {} missing corroboration; {} already posted; {} eligible",
+        eligibility.below_min_score,
+        eligibility.missing_corroboration,
+        eligibility.already_posted,
+        eligibility.eligible_count,
+    );
+    report.value["eligibility"] = json!(&eligibility);
+    if eligible.is_empty() {
         return Ok("no_eligible_story");
     }
     let mut generator = Generator::new(client);
@@ -111,24 +136,14 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
     let (article, draft) =
         selected.context("no eligible article produced a valid caption and poster bundle")?;
     report.value["caption_provider"] = json!(generator.last_provider);
+    let text = compose_caption(&draft.post, &article.link)?;
     let concept = draft.poster;
     report.value["concept_provider"] = json!(generator.last_provider);
     let image_started = Instant::now();
     let image_path = Path::new("image.jpg");
     let image_provider = render::render(client, &article, &concept, image_path).await?;
     report.stage("image", image_started);
-    let comment = env::var("SOURCE_IN_COMMENT").as_deref() != Ok("0");
-    let text = if comment {
-        draft.post
-    } else {
-        format!("{}\n\n{}", draft.post, article.link)
-    };
-    let preview = if comment {
-        format!("{text}\n\n[FIRST COMMENT]\nSource: {}", article.link)
-    } else {
-        text.clone()
-    };
-    fs::write("preview.txt", preview)?;
+    fs::write("preview.txt", &text)?;
     for (name, value) in [
         ("headline", json!(article.title)),
         ("source", json!(article.link)),
@@ -148,7 +163,7 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
         let mut reservation = git.reserve(&article)?;
         reservation.phase = Phase::Attempted;
         git.persist(&reservation, None)?;
-        let alt = format!("{} {}", concept.headline, concept.context);
+        let alt = format!("{} — {}", concept.headline, concept.punchline);
         let outcome = linkedin.publish(&text, &image, &alt).await;
         report.stage("publishing", start);
         match outcome {
@@ -159,11 +174,6 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
                 reservation.post_id = Some(id);
                 reservation.phase = Phase::Confirmed;
                 git.persist(&reservation, Some((&article, &text)))?;
-                if comment {
-                    linkedin
-                        .source_comment(reservation.post_id.as_deref().unwrap(), &article.link)
-                        .await;
-                }
                 return Ok("published");
             }
             Outcome::Rejected(status) => {

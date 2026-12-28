@@ -12,7 +12,7 @@ use std::{env, fs, path::Path, time::Duration};
 const WIDTH: u32 = 1080;
 const HEIGHT: u32 = 1350;
 const ART_WIDTH: u32 = 984;
-const ART_HEIGHT: u32 = 580;
+const ART_HEIGHT: u32 = 850;
 
 async fn cloudflare(client: &Client, scene: &str) -> Result<DynamicImage> {
     let account = env::var("CF_ACCOUNT_ID")?;
@@ -25,7 +25,7 @@ async fn cloudflare(client: &Client, scene: &str) -> Result<DynamicImage> {
         .unwrap_or_else(|_| "@cf/black-forest-labs/flux-1-schnell".into());
     let response = client.post(format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}"))
         .timeout(Duration::from_secs(18)).bearer_auth(token)
-        .json(&json!({"prompt":format!("{scene}. Wide professional editorial comic, centered composition, no written text or logos."),"steps":4}))
+        .json(&json!({"prompt":format!("{scene}. Near-square professional editorial comic, simple visual metaphor, centered composition, no written text or logos."),"steps":4}))
         .send().await.map_err(|_| anyhow::anyhow!("Cloudflare network error"))?;
     anyhow::ensure!(
         response.status().is_success(),
@@ -156,8 +156,8 @@ pub fn render_poster(
             .resize_to_fill(ART_WIDTH, ART_HEIGHT, imageops::FilterType::Lanczos3)
             .to_rgb8()
     });
-    imageops::replace(&mut image, &art, 48, 369);
-    draw_filled_rect_mut(&mut image, Rect::at(48, 1062).of_size(984, 219), CREAM);
+    imageops::replace(&mut image, &art, 48, 250);
+    draw_filled_rect_mut(&mut image, Rect::at(48, 1122).of_size(984, 150), CREAM);
 
     let font = load_font()?;
     let date = format!(
@@ -182,32 +182,11 @@ pub fn render_poster(
             centered: true,
         },
         Block {
-            text: &concept.context,
-            bounds: Rect::at(48, 240).of_size(984, 116),
-            font_sizes: 28..=39,
-            color: CREAM,
-            centered: true,
-        },
-        Block {
             text: &concept.punchline,
-            bounds: Rect::at(48, 966).of_size(984, 90),
-            font_sizes: 31..=49,
-            color: CREAM,
+            bounds: Rect::at(80, 1143).of_size(920, 108),
+            font_sizes: 32..=48,
+            color: INK,
             centered: true,
-        },
-        Block {
-            text: &concept.facts[0],
-            bounds: Rect::at(80, 1082).of_size(920, 92),
-            font_sizes: 27..=34,
-            color: INK,
-            centered: false,
-        },
-        Block {
-            text: &concept.facts[1],
-            bounds: Rect::at(80, 1181).of_size(920, 92),
-            font_sizes: 27..=34,
-            color: INK,
-            centered: false,
         },
         Block {
             text: &source,
@@ -248,10 +227,7 @@ mod tests {
         let concept = Concept {
             scene: "Two fictional engineers in a lab".into(),
             headline: "The new desktop assistant can now work across apps on your computer".into(),
-            context: "Speak or type instructions and the assistant navigates across several desktop apps while you watch.".into(),
-            punchline: "The prototype worked on one desk, just as the keynote promised.".into(),
-            facts: ["Controls: You can interrupt the assistant or end the session at any point.".into(),
-                "Availability: The desktop rollout is currently limited to eligible accounts on supported devices.".into()],
+            punchline: "My mouse is feeling unemployed today.".into(),
         };
         render_poster(&article, &concept, None, &path)?;
         assert_eq!(image::open(path)?.to_rgb8().dimensions(), (1080, 1350));
@@ -259,14 +235,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_or_excessive_news_details_fail_validation() {
-        let concept = Concept {
+    fn empty_or_excessive_punchlines_fail_validation() {
+        let mut concept = Concept {
             scene: "A fictional engineer and cursor".into(),
             headline: "New launch".into(),
-            context: "A".repeat(166),
-            punchline: "So it begins.".into(),
-            facts: ["".into(), "Another fact.".into()],
+            punchline: "A".repeat(53),
         };
         assert!(!concept.fits_brief());
+        concept.punchline.clear();
+        assert!(!concept.fits_brief());
+    }
+
+    #[test]
+    fn max_length_multiword_headline_and_punchline_fit() -> Result<()> {
+        let output = tempfile::tempdir()?;
+        let path = output.path().join("poster.jpg");
+        let article = Article {
+            title: "Fixture".into(),
+            link: "https://example.org/news".into(),
+            publisher: "example.org".into(),
+            summary: "Fixture".into(),
+            published_at: chrono::Utc::now(),
+            score: 8.0,
+            corroborated: true,
+        };
+        let concept = Concept {
+            scene: "A fictional engineer and cursor".into(),
+            headline: "A new development platform makes software workflows easier to test".into(),
+            punchline: "One more dependency and the build gets a coffee.".into(),
+        };
+        render_poster(&article, &concept, None, &path)?;
+        assert_eq!(image::image_dimensions(&path)?, (1080, 1350));
+        Ok(())
     }
 }

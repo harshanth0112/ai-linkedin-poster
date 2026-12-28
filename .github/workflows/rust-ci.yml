@@ -1,0 +1,40 @@
+name: Rust PR tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-preview.yml'
+      - '.github/workflows/rust-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.91.1 --profile minimal
+      - name: Rust regression tests (no live credentials)
+        run: cargo +1.91.1 test --locked --manifest-path rust/Cargo.toml
+      - name: Workflow report validation tests
+        run: bash rust/scripts/test-run-report.sh
+      - name: Render credential-free content-design fixture
+        run: |
+          cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml --example fixture_preview
+          test -s image.jpg
+          test -s preview.txt
+          jq -e '.status == "preview" and .fixture == true and (.concept | keys == ["headline", "punchline", "scene"]) and (.caption | contains("Source: https://"))' run-report.json
+      - name: Upload content layout preview
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: content-layout-preview
+          path: |
+            preview.txt
+            image.jpg
+            run-report.json

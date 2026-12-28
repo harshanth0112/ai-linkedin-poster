@@ -14,7 +14,9 @@ cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- auth login
 
 Set GROQ_API_KEY, GEMINI_API_KEY, CF_ACCOUNT_ID and CF_API_TOKEN locally or in repository secrets for hosted previews. TEXT_PROVIDER supports auto, groq or gemini. IMAGE_PROVIDER=local bypasses the external image service. The preview produces preview.txt, image.jpg and run-report.json. A skipped or failed preview may produce only the report. OAuth login uses the app Client ID, Client Secret and the registered loopback redirect http://localhost:8000/callback. Keep the resulting token file local.
 
-The JPEG uses a 1080 × 1350 portrait layout. It includes the article date, headline, short explainer, illustration, punchline or neutral takeaway, two factual details, and publisher credit. The renderer measures line widths and heights before writing the JPEG.
+The LinkedIn text caption aims for 850–1400 characters (validated range 600–1700, before the source). It explains what happened, why it matters, practical implications, a useful takeaway, a discussion question, and three relevant hashtags. Unsupported metrics, technical details, and unverified claims must not be invented. The application appends the selected article URL as `Source: https://…` directly in the caption, and checks the final escaped commentary length before rendering or publishing. Preview text and the live post use the same caption; the Rust workflow does not add a separate source comment.
+
+The JPEG keeps the 1080 × 1350 portrait layout but has a larger illustration area, a brief factual headline (70 characters maximum), and exactly one short witty reaction or neutral takeaway (52 characters maximum), plus date and publisher credit. Detailed explanations and facts belong in the caption, not the image. Sensitive topics use a neutral takeaway. The renderer measures line widths and heights before writing the JPEG.
 
 The caption and poster copy share one structured text response. The report records each provider attempt, elapsed time, and HTTP, timeout, JSON, or validation failure without recording raw model responses. An ordinary push to `codex/rust-migration` runs tests and generates the credential-free `preview-fixture` artifact. To run one hosted dry run on the same branch, include `[rust-preview]` in the message of the latest commit in the push. Dedicated preview branches also opt into provider checks. GitHub's manual dispatch menu requires the workflow on the default branch.
 
@@ -26,7 +28,15 @@ The workflow must be merged to the default branch before it appears in the Actio
 
 Before enabling live publishing, add `LINKEDIN_TOKEN`, `LINKEDIN_AUTHOR`, and the required text/image provider keys as GitHub Actions secrets. The local `.env` is ignored and is not available to GitHub Actions.
 
-The Rust preview ranks recent technology news across software and developer tools, consumer devices, chips and hardware, cloud and infrastructure, cybersecurity, technology business, and AI. Story recency, source weight, and independent coverage drive selection. The default window is the past 24 hours. The workflow can skip a day if no story qualifies.
+The Rust preview ranks recent technology news across software and developer tools, consumer devices, chips and hardware, cloud and infrastructure, cybersecurity, technology business, and AI. Story recency, source weight, and independent coverage drive selection. The default window is the past 24 hours. The workflow can skip a day if no story qualifies. A normal `no_eligible_story` is a successful skip when at least one configured RSS feed was fetched and parsed successfully and no ranked article passes the existing filters. It does not create a caption, image, publication reservation, or LinkedIn post. Partial feed failures are recorded and flagged as a warning; if all feeds fail or exceed the collection deadline, the run fails with `rss_collection_failed`. Generation, authorization, and publishing failures remain errors.
+
+The `run-report.json` always records the final outcome and elapsed time for completed runs. After RSS collection it includes:
+
+- `selection_policy`: effective freshness window, minimum score, corroboration setting, and generation-attempt limit.
+- `rss`: configured/succeeded/failed/deadline-exceeded feeds; per-feed HTTP status or safe failure category; entry counts (20-entry cap, missing date, stale, future, missing title/link, invalid link, accepted); URL/topic deduplication and ranked counts.
+- `eligibility`: first rejection by minimum score, corroboration, or history, plus the total eligible count and selected generation candidates. Counts are mutually exclusive, so rejected + eligible = ranked count; legitimate skipped reports have zero eligible candidates.
+
+If the job skips, open its diagnostic artifact and inspect these fields before modifying the news window or quality policy. The credential-free `Rust PR tests` workflow runs on Rust-related pull requests to main; it runs Cargo tests, report-validator fixtures, and a credential-free local rendering example. The example uploads a sample caption and poster as the `content-layout-preview` artifact; it never calls an API or publishes.
 
 ## Publishing and recovery
 

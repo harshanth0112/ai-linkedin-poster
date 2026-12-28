@@ -119,16 +119,7 @@ impl<'a> LinkedIn<'a> {
     }
 
     pub async fn publish(&self, text: &str, image: &str, alt: &str) -> Outcome {
-        let escaped: String = text
-            .chars()
-            .flat_map(|character| {
-                "\\|{}@[]()<>*_~"
-                    .contains(character)
-                    .then_some('\\')
-                    .into_iter()
-                    .chain([character])
-            })
-            .collect();
+        let escaped = escape_commentary(text);
         let response = self.headers(self.client.post("https://api.linkedin.com/rest/posts"))
             .json(&json!({"author":self.author,"commentary":escaped,"visibility":"PUBLIC",
                 "distribution":{"feedDistribution":"MAIN_FEED","targetEntities":[],"thirdPartyDistributionChannels":[]},
@@ -168,6 +159,19 @@ impl<'a> LinkedIn<'a> {
             eprintln!("Published successfully but could not add source comment");
         }
     }
+}
+
+/// Preserve LinkedIn commentary escaping in both validation and publication.
+pub(crate) fn escape_commentary(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            "\\|{}@[]()<>*_~"
+                .contains(character)
+                .then_some('\\')
+                .into_iter()
+                .chain([character])
+        })
+        .collect()
 }
 
 fn valid_upload_url(target: &Url) -> bool {

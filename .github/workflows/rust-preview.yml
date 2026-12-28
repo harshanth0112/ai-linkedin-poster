@@ -54,13 +54,16 @@ jobs:
           TEXT_PROVIDER: ${{ github.ref_name == 'codex/rust-preview-gemini' && 'gemini' || inputs.text_provider || 'auto' }}
         run: |
           cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- preview
-          test -s preview.txt
-          test -s image.jpg
-          jq -e '.status == "preview" and (.seconds.generation | type == "number")' run-report.json
-          if [ "$TEXT_PROVIDER" != auto ]; then
-            jq -e --arg provider "$TEXT_PROVIDER" '.caption_provider == $provider and .concept_provider == $provider' run-report.json
-          else
-            jq -e '.image_provider == "cloudflare"' run-report.json
+          bash rust/scripts/validate-run-report.sh preview
+          if jq -e '.status == "preview"' run-report.json > /dev/null; then
+            test -s preview.txt
+            test -s image.jpg
+            jq -e '(.seconds.generation | type == "number")' run-report.json
+            if [ "$TEXT_PROVIDER" != auto ]; then
+              jq -e --arg provider "$TEXT_PROVIDER" '.caption_provider == $provider and .concept_provider == $provider' run-report.json
+            else
+              jq -e '.image_provider == "cloudflare"' run-report.json
+            fi
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
@@ -107,10 +110,9 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           TEXT_PROVIDER: ${{ inputs.text_provider || 'auto' }}
-          SOURCE_IN_COMMENT: "1"
         run: |
           cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- publish
-          jq -e '.status == "published" and (.seconds.total | type == "number")' run-report.json
+          bash rust/scripts/validate-run-report.sh publish
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

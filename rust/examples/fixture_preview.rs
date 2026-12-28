@@ -1,5 +1,9 @@
 use anyhow::Result;
-use linkedin_poster::{generation::Concept, news::Article, render::render_poster};
+use linkedin_poster::{
+    generation::{compose_caption, Concept},
+    news::Article,
+    render::render_poster,
+};
 use serde_json::json;
 use std::{fs, path::Path, time::Instant};
 
@@ -17,24 +21,18 @@ fn main() -> Result<()> {
     let poster = Concept {
         scene: "Fictional desktop operator".into(),
         headline: article.title.clone(),
-        context: article.summary.clone(),
         punchline: "Me: Click there. No, THERE.".into(),
-        facts: [
-            "Take over: Move your mouse or press Esc twice to end the session.".into(),
-            "Rollout: Eligible ChatGPT Pro and Business Premium users on macOS.".into(),
-        ],
     };
-    let caption = "The first thing I'd hand off to a desktop AI is the filing. OpenAI introduced Skydive for ChatGPT on Mac, with voice and text control across apps. What would you delegate first?";
+    let body = "What if routine desktop work could be delegated with a simple instruction? This example explores how a computer-control assistant can navigate Mac apps using voice or text commands. The idea is not to replace every manual interaction, but to make repetitive navigation more approachable.\n\nWhy it matters: a desktop assistant may help with tasks that span several apps, but teams still need to decide where human review is important. For example, it makes sense to evaluate the tool first on low-risk filing and organization tasks rather than immediately handing it sensitive operations.\n\nPractical takeaway: compare results with the manual process, verify the final outcome, and keep control over consequential decisions. What is the first repetitive desktop task you would delegate? #AI #Productivity #DeveloperTools";
+    let caption = compose_caption(body, &article.link)?;
     render_poster(&article, &poster, None, Path::new("image.jpg"))?;
-    fs::write(
-        "preview.txt",
-        format!("{caption}\n\nSource: {}\n", article.link),
-    )?;
+    fs::write("preview.txt", &caption)?;
     fs::write(
         "run-report.json",
         serde_json::to_vec_pretty(&json!({
             "status": "preview", "fixture": true, "image_provider": "local",
-            "seconds": {"total": started.elapsed().as_secs_f64()}, "source": article.link
+            "seconds": {"total": started.elapsed().as_secs_f64()}, "source": article.link,
+            "caption": caption, "concept": poster
         }))?,
     )?;
     println!("Rendered fixture preview (1080 × 1350)");
