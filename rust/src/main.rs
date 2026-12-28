@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use linkedin_poster::{
     generation::{compose_caption, Generator},
@@ -125,17 +125,27 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
     let mut generator = Generator::new(client);
     let draft_started = Instant::now();
     let mut selected = None;
+    let mut last_generation_error = None;
     for article in eligible {
-        if let Ok(draft) = generator.draft(&article).await {
-            selected = Some((article, draft));
-            break;
+        match generator.draft(&article).await {
+            Ok(draft) => {
+                selected = Some((article, draft));
+                break;
+            }
+            Err(error) => last_generation_error = Some(error.to_string()),
         }
     }
     report.stage("generation", draft_started);
     report.value["generation_attempts"] = json!(generator.diagnostics);
-    let (article, draft) =
-        selected.context("no eligible article produced a valid caption and poster bundle")?;
+    report.value["generation_http_requests"] = json!(generator.requests_sent);
+    let Some((article, draft)) = selected else {
+        report.value["status"] = json!("generation_failed");
+        report.value["generation_error"] = json!(last_generation_error);
+        anyhow::bail!("Eligible stories found, but no AI provider produced a valid caption and poster bundle");
+    };
     report.value["caption_provider"] = json!(generator.last_provider);
+    report.value["caption_model"] = json!(generator.last_model);
+    report.value["concept_model"] = json!(generator.last_model);
     let text = compose_caption(&draft.post, &article.link)?;
     let concept = draft.poster;
     report.value["concept_provider"] = json!(generator.last_provider);

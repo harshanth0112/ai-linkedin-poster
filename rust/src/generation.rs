@@ -3,7 +3,7 @@ use crate::{
     news::{self, Article},
 };
 use anyhow::{bail, Context, Result};
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Response};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -89,29 +89,115 @@ pub fn compose_caption(post: &str, source_url: &str) -> Result<String> {
     Ok(caption)
 }
 
+const GENERATION_BUDGET_SECS: u64 = 120;
+const MAX_HTTP_ATTEMPTS: usize = 24;
+const MAX_MODELS_PER_PROVIDER: usize = 3;
+
+struct ProviderPlan {
+    name: &'static str,
+    key: String,
+    models: Vec<String>,
+    endpoint: String,
+    catalog: Option<String>,
+}
+
+impl ProviderPlan {
+    fn request(&self, client: &Client, model: &str, prompt: &str, schema: &Value) -> reqwest::RequestBuilder {
+        if self.name == "Gemini" {
+            let mut config = json!({
+                "responseMimeType":"application/json",
+                "responseJsonSchema":schema,
+                "maxOutputTokens":4096
+            });
+            if model.starts_with("gemini-3") {
+                config["thinkingConfig"] = json!({"thinkingLevel":"low"});
+            }
+            return client.post(format!("{}/{model}:generateContent", self.endpoint))
+                .header("x-goog-api-key", &self.key)
+                .json(&json!({"contents":[{"parts":[{"text":prompt}]}],"generationConfig":config}));
+        }
+        let mut body = json!({
+            "model":model, "messages":[{"role":"user","content":prompt}],
+            "stream":false
+        });
+        if self.name == "Groq" {
+            body["response_format"] = json!({"type":"json_object"});
+            body["max_completion_tokens"] = json!(4096);
+            // These model families accept different reasoning settings.
+            if model.starts_with("qwen/") {
+                body["reasoning_effort"] = json!("none");
+            } else if model.starts_with("openai/gpt-oss-") {
+                body["reasoning_effort"] = json!("low");
+            }
+        } else {
+            // Workers AI models differ in JSON-mode support. The prompt requests
+            // JSON and the same local schema/length checks are mandatory.
+            body["max_tokens"] = json!(4096);
+        }
+        client.post(&self.endpoint).bearer_auth(&self.key).json(&body)
+    }
+}
+
+fn configured_models(raw: &str, provider: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.split(',').map(str::trim)
+        .filter(|model| !model.is_empty() && model.len() <= 128
+            && model.bytes().all(|c| c.is_ascii_alphanumeric() || b"/@._-".contains(&c))
+            && (provider != "Gemini" || !model.contains('/'))
+            && (provider != "Cloudflare" || model.starts_with("@cf/")))
+        .filter(|model| seen.insert(*model))
+        .take(MAX_MODELS_PER_PROVIDER).map(str::to_owned).collect()
+}
+
+fn retry_after(response: &Response) -> Option<u64> {
+    response.headers().get("retry-after").and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok().or_else(|| {
+            chrono::DateTime::parse_from_rfc2822(value).ok().map(|date| {
+                (date.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64
+            })
+        }))
+}
+
 pub struct Generator<'a> {
     pub last_provider: Option<&'static str>,
+    pub last_model: Option<String>,
     pub diagnostics: Vec<Value>,
+    pub requests_sent: usize,
     client: &'a Client,
     deadline: Instant,
+    provider_deadline: Instant,
     blocked: HashMap<&'static str, Instant>,
     unavailable: HashSet<(&'static str, String)>,
-    groq_available: Option<bool>,
+    groq_catalog: Option<HashSet<String>>,
     correction: Option<String>,
 }
 
 impl<'a> Generator<'a> {
     pub fn new(client: &'a Client) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(GENERATION_BUDGET_SECS);
         Self {
             last_provider: None,
+            last_model: None,
             diagnostics: Vec::new(),
+            requests_sent: 0,
             client,
-            deadline: Instant::now() + Duration::from_secs(45),
+            deadline,
+            provider_deadline: deadline,
             blocked: HashMap::new(),
             unavailable: HashSet::new(),
-            groq_available: None,
+            groq_catalog: None,
             correction: None,
         }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.min(self.provider_deadline).saturating_duration_since(Instant::now())
+    }
+
+    fn block_for(&mut self, provider: &'static str, seconds: u64) {
+        // Never shorten a supplied cooldown while the run is still active.
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        self.blocked.insert(provider, Instant::now() + remaining.min(Duration::from_secs(seconds)));
     }
 
     async fn request(
@@ -120,84 +206,92 @@ impl<'a> Generator<'a> {
         model: &str,
         request: reqwest::RequestBuilder,
     ) -> Option<Response> {
-        let budget = self.deadline.saturating_duration_since(Instant::now());
-        if budget.is_zero()
-            || self
-                .blocked
-                .get(provider)
-                .is_some_and(|until| *until > Instant::now())
-            || self.unavailable.contains(&(provider, model.to_string()))
-        {
-            return None;
-        }
-        let started = Instant::now();
-        let limit = match (provider, model) {
-            (_, "catalog") => 3,
-            ("Gemini", _) => 20,
-            _ => 8,
-        };
-        match request
-            .timeout(budget.min(Duration::from_secs(limit)))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => Some(response),
-            Ok(response) => {
-                let status = response.status();
-                self.record(
-                    provider,
-                    model,
-                    started,
-                    "http_error",
-                    Some(status.as_u16()),
-                    None,
-                );
-                eprintln!("{provider}: HTTP {}", status.as_u16());
-                match status {
-                    StatusCode::NOT_FOUND => {
-                        self.unavailable.insert((provider, model.to_string()));
+        // Two retries with exponential backoff (1s, 2s) plus small jitter for
+        // transient HTTP/transport errors, within both provider and run budgets.
+        for attempt in 0u64..3 {
+            let budget = self.remaining();
+            let skipped = if budget.is_zero() || self.requests_sent >= MAX_HTTP_ATTEMPTS {
+                Some("generation_budget_exhausted")
+            } else if self.blocked.get(provider).is_some_and(|until| *until > Instant::now()) {
+                Some("provider_cooldown")
+            } else if self.unavailable.contains(&(provider, model.to_owned())) {
+                Some("model_unavailable")
+            } else {
+                None
+            };
+            if let Some(reason) = skipped {
+                self.record(provider, model, Instant::now(), reason, None, None);
+                return None;
+            }
+            let started = Instant::now();
+            let limit = match (provider, model) {
+                (_, "catalog") => 3,
+                ("Gemini", _) => 12,
+                ("Cloudflare", _) => 15,
+                _ => 8,
+            };
+            let Some(builder) = request.try_clone() else {
+                self.record(provider, model, started, "request_not_replayable", None, None);
+                return None;
+            };
+            self.requests_sent += 1;
+            let backoff = Duration::from_millis((1000 << attempt) + rand::random_range(0..=250u64));
+            let (mut delay, transient) = match builder.timeout(budget.min(Duration::from_secs(limit))).send().await {
+                Ok(response) if response.status().is_success() => return Some(response),
+                Ok(response) => {
+                    let status = response.status();
+                    let retry_after = retry_after(&response);
+                    let reason = match status.as_u16() {
+                        429 => "rate_limited",
+                        401 | 403 => "authentication_rejected",
+                        404 | 410 => "model_unavailable",
+                        408 | 500 | 502 | 503 | 504 => "provider_transient_error",
+                        _ => "http_error",
+                    };
+                    self.record(provider, model, started, reason, Some(status.as_u16()), None);
+                    if let Some(seconds) = retry_after {
+                        self.diagnostics.last_mut().unwrap()["retry_after_seconds"] = json!(seconds);
                     }
-                    StatusCode::TOO_MANY_REQUESTS => {
-                        let delay = response
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|value| {
-                                value.parse::<u64>().ok().or_else(|| {
-                                    chrono::DateTime::parse_from_rfc2822(value)
-                                        .ok()
-                                        .map(|date| {
-                                            (date.timestamp() - chrono::Utc::now().timestamp())
-                                                .max(1)
-                                                as u64
-                                        })
-                                })
-                            })
-                            .unwrap_or(60)
-                            .clamp(1, 3600);
-                        self.blocked
-                            .insert(provider, Instant::now() + Duration::from_secs(delay));
+                    match status.as_u16() {
+                        401 | 403 => { self.blocked.insert(provider, self.deadline); return None; }
+                        400 | 404 | 410 => { self.unavailable.insert((provider, model.to_owned())); return None; }
+                        429 => {
+                            let seconds = retry_after.unwrap_or(60).max(1);
+                            self.block_for(provider, seconds);
+                            // Do not switch models to bypass a provider's quota.
+                            if seconds <= 3 && attempt == 0 {
+                                (Duration::from_secs(seconds), true)
+                            } else { return None; }
+                        }
+                        408 | 500 | 502 | 503 | 504 => {
+                            if let Some(seconds) = retry_after.filter(|secs| *secs > 3) {
+                                self.block_for(provider, seconds);
+                                return None;
+                            }
+                            (retry_after.map(Duration::from_secs).unwrap_or(backoff).max(backoff), true)
+                        }
+                        _ => return None,
                     }
-                    _ if status.is_server_error() || matches!(status.as_u16(), 401 | 403) => {
-                        self.blocked.insert(provider, self.deadline);
-                    }
-                    _ => {}
                 }
-                None
+                Err(error) => {
+                    self.record(provider, model, started, transport_reason(&error), None, None);
+                    (backoff, error.is_timeout() || error.is_connect())
+                }
+            };
+            if !transient || attempt == 2 || self.requests_sent >= MAX_HTTP_ATTEMPTS {
+                return None;
             }
-            Err(error) => {
-                self.record(
-                    provider,
-                    model,
-                    started,
-                    transport_reason(&error),
-                    None,
-                    None,
-                );
-                self.blocked.insert(provider, self.deadline);
-                None
+            // A short 429 cooldown may expire while preparing the retry.
+            if let Some(until) = self.blocked.get(provider) {
+                delay = delay.max(until.saturating_duration_since(Instant::now()));
             }
+            if self.remaining() <= delay + Duration::from_secs(1) {
+                return None;
+            }
+            self.diagnostics.last_mut().unwrap()["retry_delay_ms"] = json!(delay.as_millis());
+            tokio::time::sleep(delay).await;
         }
+        None
     }
 
     fn record(
@@ -212,7 +306,7 @@ impl<'a> Generator<'a> {
         eprintln!("{provider} {model}: {reason}");
         self.diagnostics.push(json!({
             "provider": provider, "model": model,
-            "stage": if model == "catalog" { "catalog" } else { "post_bundle" },
+            "stage": match model { "catalog" => "catalog", "configuration" => "configuration", _ => "post_bundle" },
             "reason": reason, "http_status": status, "finish_reason": finish_reason,
             "elapsed_seconds": started.elapsed().as_secs_f64()
         }));
@@ -235,12 +329,6 @@ impl<'a> Generator<'a> {
                     transport_reason(&error)
                 };
                 self.record(provider, model, started, reason, None, None);
-                if error.is_timeout() {
-                    self.blocked.insert(
-                        if provider == "Groq" { "Groq" } else { "Gemini" },
-                        self.deadline,
-                    );
-                }
                 return None;
             }
         };
@@ -259,7 +347,7 @@ impl<'a> Generator<'a> {
                         | "content_filter"
                 )
             });
-        let text = if provider == "Groq" {
+        let text = if provider != "Gemini" {
             body["choices"][0]["message"]["content"]
                 .as_str()
                 .map(str::to_owned)
@@ -267,6 +355,10 @@ impl<'a> Generator<'a> {
             gemini_text(&body)
         };
         self.correction = None;
+        if matches!(finish, Some("MAX_TOKENS" | "SAFETY" | "RECITATION" | "length" | "content_filter")) {
+            self.record(provider, model, started, "incomplete_or_filtered_output", None, finish);
+            return None;
+        }
         let result = decode_draft(text.as_deref(), validate);
         let reason = match &result {
             Ok(_) => "accepted",
@@ -292,107 +384,108 @@ impl<'a> Generator<'a> {
         validate: impl Fn(&T) -> Check,
     ) -> Result<T> {
         let mode = env::var("TEXT_PROVIDER").unwrap_or_default();
-        let groq = env::var("GROQ_MODELS").unwrap_or_else(|_| "qwen/qwen3.8-27b".into());
-        let groq = groq.split(',').next().unwrap_or_default().trim();
-        if let Ok(key) = env::var("GROQ_API_KEY") {
-            if mode != "gemini" && !key.is_empty() {
-                if self.groq_available.is_none() {
-                    let request = self
-                        .client
-                        .get("https://api.groq.com/openai/v1/models")
-                        .bearer_auth(&key);
-                    let models = self.request("Groq", "catalog", request).await;
-                    self.groq_available = Some(if let Some(models) = models {
-                        models
-                            .json::<Value>()
-                            .await
-                            .ok()
-                            .and_then(|v| {
-                                v["data"].as_array().map(|models| {
-                                    models.iter().any(|m| {
-                                        m["id"] == groq && m["active"].as_bool().unwrap_or(true)
-                                    })
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    });
-                }
-                if self.groq_available == Some(true) {
-                    let mut input = prompt.to_owned();
-                    for attempt in 0..2 {
-                        self.correction = None;
-                        let started = Instant::now();
-                        let request = self.client.post("https://api.groq.com/openai/v1/chat/completions").bearer_auth(&key)
-                        .json(&json!({"model": groq, "messages":[{"role":"user","content":input}],
-                            "response_format":{"type":"json_object"}, "reasoning_effort":"none","max_completion_tokens":2200}));
-                        if let Some(response) = self.request("Groq", groq, request).await {
-                            if let Some(value) = self
-                                .decode("Groq", groq, response, started, &validate)
-                                .await
-                            {
-                                println!("Text from Groq ({groq})");
-                                self.last_provider = Some("groq");
-                                return Ok(value);
-                            }
-                        }
-                        let Some(detail) = self.correction.take() else {
-                            break;
-                        };
-                        if attempt != 0
-                            || self.deadline.saturating_duration_since(Instant::now())
-                                < Duration::from_secs(14)
-                        {
-                            break;
-                        }
-                        input = format!("{prompt}\nThe prior reply failed this validation rule: {detail}. Return a fresh complete JSON object and correct this field.");
-                    }
-                } else {
-                    self.record(
-                        "Groq",
-                        groq,
-                        Instant::now(),
-                        "model_unavailable_in_catalog",
-                        None,
-                        None,
-                    );
-                }
+        let mode = if mode.is_empty() { "auto" } else { mode.as_str() };
+        anyhow::ensure!(matches!(mode, "auto" | "groq" | "gemini" | "cloudflare"),
+            "TEXT_PROVIDER must be auto, groq, gemini, or cloudflare");
+        let mut plans = Vec::new();
+        for (name, key_var, model_var, defaults, endpoint) in [
+            ("Groq", "GROQ_API_KEY", "GROQ_MODELS", "qwen/qwen3.8-27b,openai/gpt-oss-20b", "https://api.groq.com/openai/v1/chat/completions"),
+            ("Gemini", "GEMINI_API_KEY", "GEMINI_MODELS", "gemini-3.5-flash,gemini-3.1-flash-lite", "https://generativelanguage.googleapis.com/v1beta/models"),
+            ("Cloudflare", "CF_API_TOKEN", "CF_TEXT_MODELS", "@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b", ""),
+        ] {
+            if mode != "auto" && mode != name.to_ascii_lowercase() { continue; }
+            let key = env::var(key_var).unwrap_or_default();
+            if key.trim().is_empty() {
+                self.record(name, "configuration", Instant::now(), "missing_credentials", None, None);
+                continue;
             }
-        }
-        if mode != "groq" {
-            if let Ok(key) = env::var("GEMINI_API_KEY").and_then(|key| {
-                if key.trim().is_empty() {
-                    Err(env::VarError::NotPresent)
-                } else {
-                    Ok(key)
+            let endpoint = if name == "Cloudflare" {
+                let account = env::var("CF_ACCOUNT_ID").unwrap_or_default();
+                if account.len() != 32 || !account.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    self.record(name, "configuration", Instant::now(), "invalid_account_configuration", None, None);
+                    continue;
                 }
-            }) {
-                let models =
-                    env::var("GEMINI_MODELS").unwrap_or_else(|_| "gemini-3.5-flash".into());
-                for model in models
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
-                {
+                format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1/chat/completions")
+            } else { endpoint.to_owned() };
+            let models = configured_models(&env::var(model_var).unwrap_or_else(|_| defaults.into()), name);
+            if models.is_empty() {
+                self.record(name, "configuration", Instant::now(), "no_configured_models", None, None);
+                continue;
+            }
+            plans.push(ProviderPlan {
+                name, key: key.trim().to_owned(), models, endpoint,
+                catalog: (name == "Groq").then(|| "https://api.groq.com/openai/v1/models".into()),
+            });
+        }
+        self.generate_with(prompt, &schema, &validate, &plans).await
+    }
+
+    async fn generate_with<T: DeserializeOwned>(
+        &mut self,
+        prompt: &str,
+        schema: &Value,
+        validate: &impl Fn(&T) -> Check,
+        plans: &[ProviderPlan],
+    ) -> Result<T> {
+        self.last_provider = None;
+        self.last_model = None;
+        for plan in plans {
+            let provider = plan.name;
+            // Bound each provider so a slow service cannot consume the whole
+            // run's budget before the other providers get their chance.
+            let slice = match provider { "Groq" => 30, "Gemini" => 40, _ => 40 };
+            self.provider_deadline = self.deadline.min(Instant::now() + Duration::from_secs(slice));
+            if let Some(catalog) = &plan.catalog {
+                if self.groq_catalog.is_none() {
                     let started = Instant::now();
-                    let request = self.client.post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"))
-                        .header("x-goog-api-key", &key).json(&json!({"contents":[{"parts":[{"text":prompt}]}],
-                            "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":schema,"maxOutputTokens":2400}}));
-                    if let Some(response) = self.request("Gemini", model, request).await {
-                        if let Some(value) = self
-                            .decode("Gemini", model, response, started, &validate)
-                            .await
-                        {
-                            println!("Text from Gemini ({model})");
-                            self.last_provider = Some("gemini");
+                    let request = self.client.get(catalog).bearer_auth(&plan.key);
+                    if let Some(response) = self.request(provider, "catalog", request).await {
+                        let parsed = response.json::<Value>().await.ok().and_then(|v| {
+                            v["data"].as_array().map(|models| models.iter()
+                                .filter(|m| m["active"].as_bool().unwrap_or(true))
+                                .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                                .collect::<HashSet<_>>())
+                        });
+                        self.record(provider, "catalog", started,
+                            if parsed.is_some() { "catalog_loaded" } else { "invalid_catalog" }, None, None);
+                        self.groq_catalog = parsed;
+                    }
+                }
+                // Do not guess at account model access when catalog validation fails.
+                if self.groq_catalog.is_none() { continue; }
+            }
+            let stage_deadline = self.provider_deadline;
+            for (index, model) in plan.models.iter().enumerate() {
+                // Leave part of the provider slice for later configured models.
+                let share = stage_deadline.saturating_duration_since(Instant::now())
+                    / (plan.models.len() - index) as u32;
+                self.provider_deadline = stage_deadline.min(Instant::now() + share);
+                if plan.catalog.is_some() && !self.groq_catalog.as_ref().is_some_and(|models| models.contains(model)) {
+                    self.record(provider, model, Instant::now(), "model_unavailable_in_catalog", None, None);
+                    continue;
+                }
+                let mut input = prompt.to_owned();
+                for correction_attempt in 0..2 {
+                    self.correction = None;
+                    let started = Instant::now();
+                    let request = plan.request(self.client, model, &input, schema);
+                    if let Some(response) = self.request(provider, model, request).await {
+                        if let Some(value) = self.decode(provider, model, response, started, validate).await {
+                            println!("Text from {provider} ({model})");
+                            self.last_provider = Some(match provider {
+                                "Groq" => "groq", "Gemini" => "gemini", _ => "cloudflare"
+                            });
+                            self.last_model = Some(model.clone());
                             return Ok(value);
                         }
                     }
+                    let Some(detail) = self.correction.take() else { break; };
+                    if correction_attempt != 0 || self.remaining() < Duration::from_secs(5) { break; }
+                    input = format!("{prompt}\nThe prior reply failed this validation rule: {detail}. Return a fresh complete JSON object and correct this field.");
                 }
             }
         }
-        bail!("No provider returned valid content within the text generation budget");
+        bail!("No configured AI provider returned a valid caption and poster bundle within the generation budget");
     }
 
     pub async fn draft(&mut self, article: &Article) -> Result<Draft> {
@@ -604,7 +697,7 @@ mod tests {
             .is_none());
         let reason = &generator.diagnostics[0]["reason"];
         assert!(reason == "response_timeout" || reason == "connect_timeout");
-        assert!(generator.blocked.contains_key("Gemini"));
+        assert!(!generator.blocked.contains_key("Gemini"));
         server.abort();
     }
 
@@ -635,6 +728,177 @@ mod tests {
             .await
             .is_none());
     }
+    // Real loopback HTTP fixtures exercise the same request builders, retry
+    // policy, envelope decoders and validation as production, with fake keys.
+    async fn scripted_server(responses: Vec<(u16, &'static str, Value)>)
+        -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, headers, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..end]);
+                        let len = head.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else { None }
+                        }).unwrap_or(0);
+                        if data.len() >= end + 4 + len { break; }
+                    }
+                }
+                requests.push(String::from_utf8(data).unwrap());
+                let body = body.to_string();
+                let message = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(message.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (format!("http://{address}"), task)
+    }
+
+    fn test_plan(provider: &'static str, base: &str, models: &[&str]) -> ProviderPlan {
+        ProviderPlan {
+            name: provider,
+            key: "fixture-secret".into(),
+            models: models.iter().map(|m| (*m).into()).collect(),
+            endpoint: format!("{base}/{provider}"),
+            catalog: (provider == "Groq").then(|| format!("{base}/catalog")),
+        }
+    }
+
+    fn valid_completion(provider: &str) -> Value {
+        let content = draft_json(&detailed_caption(), "New software release", "My backlog says hello.").to_string();
+        if provider == "Gemini" {
+            json!({"candidates":[{"content":{"parts":[{"text":content}]},"finishReason":"STOP"}]})
+        } else {
+            json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]})
+        }
+    }
+
+    #[tokio::test]
+    async fn run_32_quota_and_capacity_failure_falls_back_to_cloudflare() {
+        let (base, server) = scripted_server(vec![
+            (200, "", json!({"data":[{"id":"qwen/qwen3.8-27b","active":true},{"id":"openai/gpt-oss-20b","active":true}]})),
+            (429, "Retry-After: 60\r\n", json!({"error":"private fixture response"})),
+            (503, "", json!({})),
+            (503, "", json!({})),
+            (503, "", json!({})),
+            (200, "", valid_completion("Cloudflare")),
+        ]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut generator = Generator::new(&client);
+        let plans = [
+            test_plan("Groq", &base, &["qwen/qwen3.8-27b","openai/gpt-oss-20b"]),
+            test_plan("Gemini", &base, &["gemini-3.5-flash"]),
+            test_plan("Cloudflare", &base, &["@cf/google/gemma-4-26b-a4b-it"]),
+        ];
+        let draft: Draft = generator.generate_with("Return JSON", &json!({}), &Draft::validate, &plans).await.unwrap();
+        assert!(draft.poster.fits_brief());
+        assert_eq!(generator.last_provider, Some("cloudflare"));
+        assert_eq!(generator.last_model.as_deref(), Some("@cf/google/gemma-4-26b-a4b-it"));
+        assert_eq!(generator.requests_sent, 6);
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /catalog"));
+        assert!(requests[1].contains("qwen/qwen3.8-27b"));
+        assert!(requests[2..5].iter().all(|r| r.starts_with("POST /Gemini/")));
+        assert!(requests[5].starts_with("POST /Cloudflare"));
+        let diag = json!(generator.diagnostics).to_string();
+        assert!(diag.contains("rate_limited") && diag.contains("provider_cooldown"));
+        assert!(diag.contains("provider_transient_error") && diag.contains("accepted"));
+        assert!(!diag.contains("fixture-secret") && !diag.contains("private fixture response"));
+    }
+
+    #[tokio::test]
+    async fn gemini_transient_failure_retries_then_accepts_alternate_model() {
+        let (base, server) = scripted_server(vec![
+            (503, "", json!({})), (503, "", json!({})), (503, "", json!({})),
+            (200, "", valid_completion("Gemini")),
+        ]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut generator = Generator::new(&client);
+        let plans = [test_plan("Gemini", &base, &["gemini-3.5-flash","gemini-3.1-flash-lite"])];
+        let _: Draft = generator.generate_with("Return JSON", &json!({}), &Draft::validate, &plans).await.unwrap();
+        assert_eq!(generator.last_model.as_deref(), Some("gemini-3.1-flash-lite"));
+        let requests = server.await.unwrap();
+        assert!(requests[0..3].iter().all(|r| r.contains("gemini-3.5-flash:generateContent")));
+        assert!(requests[3].contains("gemini-3.1-flash-lite:generateContent"));
+    }
+
+    #[tokio::test]
+    async fn short_retry_after_retries_same_model_only() {
+        let (base, server) = scripted_server(vec![
+            (429, "Retry-After: 1\r\n", json!({})),
+            (200, "", valid_completion("Cloudflare")),
+        ]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut generator = Generator::new(&client);
+        let plans = [test_plan("Cloudflare", &base, &["@cf/test/model"])];
+        let started = Instant::now();
+        let _: Draft = generator.generate_with("Return JSON", &json!({}), &Draft::validate, &plans).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].split("\r\n\r\n").last(), requests[1].split("\r\n\r\n").last());
+    }
+
+    #[tokio::test]
+    async fn groq_catalog_filters_unavailable_and_uses_next_configured_model() {
+        let (base, server) = scripted_server(vec![
+            (200, "", json!({"data":[{"id":"qwen/qwen3.8-27b","active":false},{"id":"openai/gpt-oss-20b","active":true}]})),
+            (200, "", valid_completion("Groq")),
+        ]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut generator = Generator::new(&client);
+        let plans = [test_plan("Groq", &base, &["qwen/qwen3.8-27b","openai/gpt-oss-20b"])];
+        let _: Draft = generator.generate_with("Return JSON", &json!({}), &Draft::validate, &plans).await.unwrap();
+        assert_eq!(generator.last_model.as_deref(), Some("openai/gpt-oss-20b"));
+        let requests = server.await.unwrap();
+        assert!(requests[1].contains(r#""reasoning_effort":"low""#));
+        assert!(generator.diagnostics.iter().any(|d| d["reason"] == "model_unavailable_in_catalog"));
+    }
+
+    #[tokio::test]
+    async fn all_providers_rejected_is_error_not_success_or_skip() {
+        let (base, server) = scripted_server(vec![
+            (401, "", json!({})),
+            (400, "", json!({})),
+            (200, "", json!({"choices":[{"message":{"content":"not JSON"}}]})),
+            (200, "", json!({"choices":[{"message":{"content":"still not JSON"}}]})),
+        ]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut generator = Generator::new(&client);
+        let plans = [
+            test_plan("Groq", &base, &["fixture","another"]),
+            test_plan("Gemini", &base, &["fixture"]),
+            test_plan("Cloudflare", &base, &["@cf/test/model"]),
+        ];
+        let result: Result<Draft> = generator.generate_with("Return JSON", &json!({}), &Draft::validate, &plans).await;
+        assert!(result.is_err());
+        assert!(generator.last_provider.is_none());
+        assert!(generator.last_model.is_none());
+        assert_eq!(generator.requests_sent, 4);
+        let requests = server.await.unwrap();
+        assert!(requests[3].contains("prior reply failed this validation rule"));
+        assert!(generator.diagnostics.iter().any(|d| d["reason"] == "authentication_rejected"));
+        assert!(generator.diagnostics.iter().any(|d| d["reason"] == "invalid_model_json"));
+    }
+
+    #[test]
+    fn configured_models_deduplicate_and_limit_and_only_allow_workers_ai() {
+        assert_eq!(configured_models(" model-a,model-a, model-b,model-c,model-d", "Groq"), ["model-a","model-b","model-c"]);
+        assert_eq!(configured_models("openai/gpt-5,@cf/test/model,https://example.com", "Cloudflare"), ["@cf/test/model"]);
+        assert_eq!(configured_models("bad/model,good-model", "Gemini"), ["good-model"]);
+    }
+
     #[test]
     fn joins_visible_gemini_parts() {
         let body = json!({"candidates":[{"content":{"parts":[{"text":"internal","thought":true},{"text":"a"},{"text":"b"}]}}]});
