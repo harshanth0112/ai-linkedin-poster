@@ -38,12 +38,26 @@ The workflow must be merged to the default branch before it appears in the Actio
 
 Before enabling live publishing, add `LINKEDIN_TOKEN`, `LINKEDIN_AUTHOR`, and the required text/image provider keys as GitHub Actions secrets. The local `.env` is ignored and is not available to GitHub Actions.
 
-The Rust preview ranks recent technology news across software and developer tools, consumer devices, chips and hardware, cloud and infrastructure, cybersecurity, technology business, and AI. Story recency, source weight, and independent coverage drive selection. The default window is the past 24 hours. The workflow can skip a day if no story qualifies. A normal `no_eligible_story` is a successful skip when at least one configured RSS feed was fetched and parsed successfully and no ranked article passes the existing filters. It does not create a caption, image, publication reservation, or LinkedIn post. Partial feed failures are recorded and flagged as a warning; if all feeds fail or exceed the collection deadline, the run fails with `rss_collection_failed`. Generation, authorization, and publishing failures remain errors.
+The Rust preview ranks recent technology news across software and developer tools, consumer devices, chips and hardware, cloud and infrastructure, cybersecurity, technology business, and AI. Story recency, source weight, and independent coverage drive selection. At the scheduled **8:00 AM IST (02:30 UTC)** run, RSS is fetched once for up to 48 hours, under the existing four-second collection deadline, then selection tries these tiers in order:
+
+| Tier | Window | Minimum score |
+|---|---:|---:|
+| Primary | 24 hours | 6.7 |
+| Expanded window | 48 hours | 6.7 |
+| Relaxed score | 48 hours | 6.4 |
+| Score floor | 48 hours | 6.0 |
+
+Each new window recomputes ranking and corroboration using only entries within that window. The primary score therefore remains identical to the original 24-hour ranking; recency bonuses for the widened window use the 48-hour horizon. The first tier with an eligible article wins; score-only tiers reuse the expanded ranking. The same corroboration requirement and URL/topic history check apply to every tier. At most two candidates from the winning tier are tried for generation, and the minimum 10 distinct hashtags and source-link validation remain mandatory. Provider failures do not cause score relaxation.
+
+Local configuration: `NEWS_WINDOW_HOURS` defaults to 24; `NEWS_FALLBACK_WINDOW_HOURS` defaults to 48 (or the primary window if larger). Windows are bounded at 168 hours and fallback cannot be shorter than primary. `MIN_SCORE` defaults to 6.7; `MIN_SCORE_FLOOR` defaults to 6.0. An explicitly set `MIN_SCORE` remains the floor unless `MIN_SCORE_FLOOR` is also set. Setting the fallback equal to the primary and the floor equal to the primary score disables the adaptive tiers. Default live runs retain corroboration; fallback never turns it off.
+
+The workflow can still skip a day if no story qualifies. A normal `no_eligible_story` is a successful skip when at least one configured RSS feed was fetched and parsed successfully and all planned tiers were exhausted with no eligible articles. It does not create a caption, image, publication reservation, or LinkedIn post. Partial feed failures are recorded and flagged as a warning; if all feeds fail or exceed the collection deadline, the run fails with `rss_collection_failed`. Generation, authorization, and publishing failures remain errors.
 
 The `run-report.json` always records the final outcome and elapsed time for completed runs. After RSS collection it includes:
 
-- `selection_policy`: effective freshness window, minimum score, corroboration setting, and generation-attempt limit.
-- `rss`: configured/succeeded/failed/deadline-exceeded feeds; per-feed HTTP status or safe failure category; entry counts (20-entry cap, missing date, stale, future, missing title/link, invalid link, accepted); URL/topic deduplication and ranked counts.
+- `selection_policy`: primary/fallback windows, score floor, effective final window and score, planned tiers, corroboration setting, and generation-attempt limit.
+- `selection_tiers`: eligibility and deduplication counters for each attempted tier; `selected_tier` identifies the winning tier or is null when all tiers are exhausted.
+- `rss`: configured/succeeded/failed/deadline-exceeded feeds; per-feed HTTP status or safe failure category; entry counts (20-entry cap, missing date, stale relative to the maximum collection window, future, missing title/link, invalid link, accepted); URL/topic deduplication and ranked counts for the final attempted tier.
 - `eligibility`: first rejection by minimum score, corroboration, or history, plus the total eligible count and selected generation candidates. Counts are mutually exclusive, so rejected + eligible = ranked count; legitimate skipped reports have zero eligible candidates.
 
 If the job skips, open its diagnostic artifact and inspect these fields before modifying the news window or quality policy. The credential-free `Rust PR tests` workflow runs on Rust-related pull requests to main; it runs Cargo tests, report-validator fixtures, and a credential-free local rendering example. The example uploads a sample caption and poster as the `content-layout-preview` artifact; it never calls an API or publishes.
@@ -52,7 +66,7 @@ If the job skips, open its diagnostic artifact and inspect these fields before m
 
 The `rust-preview.yml` workflow owns the 02:30 UTC (8:00 AM IST) schedule and manual dispatch. It sets `LINKEDIN_RUST_LIVE=1` only in the `live-publish` job, which requires the default branch and runs either on schedule or on manual dispatch with **dry_run** unchecked. The binary independently checks the Actions event, default branch, repository, and exact workflow identity. Only that job receives LinkedIn secrets and contents write access. The Python workflow is preview-only and has no publishing schedule.
 
-Reservations live in .linkedin-publications on the remote default branch. A fast-forward push and remote tip verification are required for both the reserved and attempted transitions before LinkedIn post creation. Confirmed posts also update posted.json and post_log.csv. If a remote push fails or a create-post result is unclear, stop. Review the tagged runner log and LinkedIn account activity. Record confirmed along with the post ID and compatible history if the post exists. Change an attempted record to rejected only after confirming no publication occurred. Never delete uncertain state to retry a post.
+For live runs, a valid confirmed receipt for the current IST date yields `already_published_today` before RSS or AI generation; the report includes the receipt and LinkedIn URL. Preview mode is unaffected and can still generate a new eligible preview. Reserved or uncertain attempts are not classified as successful skips, and all final reservation guards remain active. Reservations live in .linkedin-publications on the remote default branch. A fast-forward push and remote tip verification are required for both the reserved and attempted transitions before LinkedIn post creation. Confirmed posts also update posted.json and post_log.csv. If a remote push fails or a create-post result is unclear, stop. Review the tagged runner log and LinkedIn account activity. Record confirmed along with the post ID and compatible history if the post exists. Change an attempted record to rejected only after confirming no publication occurred. Never delete uncertain state to retry a post.
 
 ## Cutover gates
 

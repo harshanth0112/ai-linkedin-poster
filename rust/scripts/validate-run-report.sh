@@ -17,7 +17,14 @@ jq -e --arg expected "$expected" '
   ( .status == $expected or
     (.status == "no_eligible_story" and
       (.rss.feeds_succeeded | type == "number" and . > 0) and
-      .eligibility.eligible_count == 0))
+      .eligibility.eligible_count == 0 and
+      (.selection_tiers | type == "array" and length > 0 and all(.[]; .eligibility.eligible_count == 0)) and
+      ((.selection_tiers | map(.tier)) == .selection_policy.planned_tiers) and
+      .selected_tier == null) or
+    ($expected == "published" and .status == "already_published_today" and
+      .daily_publication.confirmed == true and
+      (.daily_publication.date_ist | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and
+      (.daily_publication.post_id | type == "string" and test("^urn:li:(share|ugcPost):[0-9]+$"))))
 ' "$report" > /dev/null
 
 if jq -e '(.rss.feeds_failed + .rss.feeds_deadline_exceeded) > 0' "$report" > /dev/null; then
@@ -25,5 +32,9 @@ if jq -e '(.rss.feeds_failed + .rss.feeds_deadline_exceeded) > 0' "$report" > /d
 fi
 
 if jq -e '.status == "no_eligible_story"' "$report" > /dev/null; then
-  echo "::notice::No eligible story found. Skipped successfully; no LinkedIn post created."
+  echo "::notice::All selection tiers exhausted. No eligible story found; skipped successfully."
+fi
+
+if jq -e '.status == "already_published_today"' "$report" > /dev/null; then
+  echo "::notice::A confirmed LinkedIn post already exists for today (IST); no additional post created."
 fi

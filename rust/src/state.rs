@@ -40,6 +40,24 @@ pub struct Reservation {
     pub post_id: Option<String>,
 }
 
+fn confirmed_for_day<'a>(records: &'a [Reservation], day: &str) -> Result<Option<&'a str>> {
+    // Never turn an unresolved prior publication into a normal daily skip.
+    anyhow::ensure!(
+        !records.iter().any(|record| matches!(record.phase, Phase::Attempted | Phase::NeedsReconciliation)),
+        "an earlier publishing attempt requires reconciliation"
+    );
+    if let Some(record) = records.iter().find(|record| record.day == day && record.phase == Phase::Confirmed) {
+        let id = record.post_id.as_deref().context("confirmed publication has no post ID")?;
+        anyhow::ensure!(
+            id.strip_prefix("urn:li:share:").or_else(|| id.strip_prefix("urn:li:ugcPost:"))
+                .is_some_and(|value| !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())),
+            "confirmed publication has an invalid post ID"
+        );
+        return Ok(Some(id));
+    }
+    Ok(None)
+}
+
 pub struct LiveGit {
     root: PathBuf,
     branch: String,
@@ -146,6 +164,15 @@ impl LiveGit {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Read-only preflight: a confirmed post today is a normal daily skip.
+    /// reserve() still verifies the remote and all day/story guards before creation.
+    pub fn confirmed_today(&self) -> Result<Option<(String, String)>> {
+        self.verify_tip()?;
+        let day = Utc::now().with_timezone(&FixedOffset::east_opt(19_800).unwrap()).format("%F").to_string();
+        let records = self.read()?;
+        Ok(confirmed_for_day(&records, &day)?.map(|id| (day, id.to_owned())))
     }
 
     pub fn reserve(&mut self, article: &Article) -> Result<Reservation> {
@@ -317,6 +344,26 @@ pub fn already_posted(article: &Article, history: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_daily_skip_requires_valid_receipt_and_no_unresolved_attempt() {
+        let receipt = |phase, day: &str, id: Option<&str>| Reservation {
+            phase, day: day.into(), story: "https://example.org/story".into(), post_id: id.map(str::to_owned),
+        };
+        let day = "2026-12-28";
+        let confirmed = receipt(Phase::Confirmed, day, Some("urn:li:share:123"));
+        assert_eq!(confirmed_for_day(&[confirmed], day).unwrap(), Some("urn:li:share:123"));
+        let previous = receipt(Phase::Confirmed, "2026-12-27", Some("urn:li:share:123"));
+        assert!(confirmed_for_day(&[previous], day).unwrap().is_none());
+        for phase in [Phase::Attempted, Phase::NeedsReconciliation] {
+            let today = receipt(Phase::Confirmed, day, Some("urn:li:share:123"));
+            let pending = receipt(phase, "2026-12-27", None);
+            assert!(confirmed_for_day(&[today, pending], day).is_err());
+        }
+        assert!(confirmed_for_day(&[receipt(Phase::Confirmed, day, None)], day).is_err());
+        assert!(confirmed_for_day(&[receipt(Phase::Confirmed, day, Some("urn:li:share:"))], day).is_err());
+        assert!(confirmed_for_day(&[receipt(Phase::Reserved, day, None)], day).unwrap().is_none());
+    }
 
     #[test]
     fn remote_reservation_rejects_competitor_and_persists_uncertainty() -> Result<()> {

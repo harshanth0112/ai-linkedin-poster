@@ -69,6 +69,12 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
         let git = LiveGit::authorize(&linkedin.author)?;
         linkedin.check().await?;
         report.stage("authentication", auth);
+        if let Some((day, post_id)) = git.confirmed_today()? {
+            println!("Already published successfully for {day} IST; no additional post will be created.");
+            report.value["daily_publication"] = json!({"date_ist": day, "post_id": post_id, "confirmed": true});
+            report.value["linkedin_url"] = json!(format!("https://www.linkedin.com/feed/update/{post_id}/"));
+            return Ok("already_published_today");
+        }
         Some((git, linkedin))
     } else {
         None
@@ -81,44 +87,55 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
         "NEWS_WINDOW_HOURS must be between 1 and 168"
     );
     let min_score: f64 = env_number("MIN_SCORE", 6.7)?;
-    anyhow::ensure!(min_score.is_finite(), "MIN_SCORE must be finite");
-    let require_corroboration = env::var("REQUIRE_CORROBORATION").as_deref() != Ok("0");
-    let (ranked, collection) = news::collect(client, hours).await;
-    report.stage("rss_and_ranking", rss);
-    report.value["candidate_count"] = json!(ranked.len());
+    // A deliberate MIN_SCORE override stays strict unless a floor is also
+    // explicitly supplied. The scheduled default uses the 6.0 floor.
+    let floor_default = if env::var("MIN_SCORE").is_ok() { min_score } else { 6.0 };
+    let policy = news::AdaptivePolicy {
+        primary_window_hours: hours,
+        fallback_window_hours: env_number("NEWS_FALLBACK_WINDOW_HOURS", hours.max(48))?,
+        primary_min_score: min_score,
+        min_score_floor: env_number("MIN_SCORE_FLOOR", floor_default)?,
+        require_corroboration: env::var("REQUIRE_CORROBORATION").as_deref() != Ok("0"),
+    };
+    policy.validate()?;
     report.value["selection_policy"] = json!({
-        "news_window_hours": hours,
-        "min_score": min_score,
-        "require_corroboration": require_corroboration,
+        "primary_window_hours": policy.primary_window_hours,
+        "fallback_window_hours": policy.fallback_window_hours,
+        "primary_min_score": policy.primary_min_score,
+        "min_score_floor": policy.min_score_floor,
+        "require_corroboration": policy.require_corroboration,
         "max_generation_candidates": 2,
+        "planned_tiers": policy.tiers(),
     });
-    report.value["rss"] = json!(&collection);
+    let selection = news::collect_adaptive(client, policy, |article| state::already_posted(article, &history)).await?;
+    report.stage("rss_and_ranking", rss);
+    let collection = &selection.collection;
+    report.value["candidate_count"] = json!(collection.ranked_count);
+    report.value["rss"] = json!(collection);
+    report.value["selection_tiers"] = json!(&selection.tiers);
+    report.value["selected_tier"] = json!(selection.selected_tier);
     println!(
-        "RSS: {} of {} feeds succeeded; {} failed; {} exceeded deadline; {} ranked stories",
-        collection.feeds_succeeded,
-        collection.feeds_configured,
-        collection.feeds_failed,
-        collection.feeds_deadline_exceeded,
-        ranked.len(),
+        "RSS: {} of {} feeds succeeded; {} failed; {} exceeded deadline; {} ranked stories in final attempted tier",
+        collection.feeds_succeeded, collection.feeds_configured, collection.feeds_failed,
+        collection.feeds_deadline_exceeded, collection.ranked_count,
     );
     if !collection.has_successful_feed() {
         report.value["status"] = json!("rss_collection_failed");
         anyhow::bail!("No configured RSS feed was fetched and parsed successfully");
     }
-    let (eligible, eligibility) = news::select_eligible(
-        ranked,
-        min_score,
-        require_corroboration,
-        |article| state::already_posted(article, &history),
-    );
-    println!(
-        "Eligibility: {} below score; {} missing corroboration; {} already posted; {} eligible",
-        eligibility.below_min_score,
-        eligibility.missing_corroboration,
-        eligibility.already_posted,
-        eligibility.eligible_count,
-    );
-    report.value["eligibility"] = json!(&eligibility);
+    for stage in &selection.tiers {
+        let e = &stage.eligibility;
+        println!(
+            "Eligibility [{}: {}h, score >= {:.2}]: {} below score; {} missing corroboration; {} already posted; {} eligible",
+            stage.tier.name, stage.tier.news_window_hours, stage.tier.min_score,
+            e.below_min_score, e.missing_corroboration, e.already_posted, e.eligible_count,
+        );
+    }
+    let last = selection.tiers.last().expect("successful collection attempts at least one tier");
+    report.value["eligibility"] = json!(&last.eligibility);
+    report.value["selection_policy"]["news_window_hours"] = json!(last.tier.news_window_hours);
+    report.value["selection_policy"]["min_score"] = json!(last.tier.min_score);
+    let eligible = selection.eligible;
     if eligible.is_empty() {
         return Ok("no_eligible_story");
     }
