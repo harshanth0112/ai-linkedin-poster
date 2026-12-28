@@ -50,7 +50,29 @@ type Check = std::result::Result<(), String>;
 
 const MIN_CAPTION_CHARS: usize = 600;
 const MAX_CAPTION_CHARS: usize = 1700;
+pub const MIN_HASHTAGS: usize = 10;
 const MAX_LINKEDIN_COMMENTARY_UNITS: usize = 3000;
+
+/// Count distinct, case-insensitive hashtags in the generated text, not the source URL.
+pub fn hashtag_count(post: &str) -> usize {
+    let mut tags = HashSet::new();
+    for (index, _) in post.match_indices('#') {
+        // Ignore embedded hash symbols (e.g. C#), Markdown double hashes,
+        // and tags stuck directly onto another word or hashtag.
+        if post[..index].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '#') {
+            continue;
+        }
+        let tag: String = post[index + 1..].chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        // Bare hashes, punctuation, underscores and numeric-only fragments
+        // are not useful topic hashtags.
+        if tag.chars().any(char::is_alphabetic) {
+            tags.insert(tag.to_lowercase());
+        }
+    }
+    tags.len()
+}
 
 fn validate_caption(post: &str) -> Check {
     let length = post.trim().chars().count();
@@ -65,6 +87,10 @@ fn validate_caption(post: &str) -> Check {
     }
     if lowercase.lines().any(|line| line.trim_start().starts_with("source:")) {
         return Err("post must omit Source lines; the application appends the source".into());
+    }
+    let tags = hashtag_count(post);
+    if tags < MIN_HASHTAGS {
+        return Err(format!("post must include at least {MIN_HASHTAGS} distinct relevant hashtags (received {tags}); add a space-separated hashtag line without duplicates"));
     }
     Ok(())
 }
@@ -493,10 +519,12 @@ impl<'a> Generator<'a> {
         self.generate(
             &format!(
                 "Write a detailed, credible LinkedIn technology-news caption and a minimal humorous mobile poster as one JSON object. \
-                 Return exactly {{\"post\":\"aim for 850–1400 characters, hard limits 600–1700, no URLs\",\"poster\":{{\"headline\":\"max 70 characters; aim for 45\",\"punchline\":\"max 52 characters; aim for 30\",\"scene\":\"max 700 characters; aim for 180\"}}}}. \
+                 Return exactly {{\"post\":\"aim for 1000–1550 characters including hashtags, hard limits 600–1700, no URLs\",\"poster\":{{\"headline\":\"max 70 characters; aim for 45\",\"punchline\":\"max 52 characters; aim for 30\",\"scene\":\"max 700 characters; aim for 180\"}}}}. \
                  Caption: start with a clear factual hook, explain what happened and how it works using only supported information, \
                  explain why it matters and its practical implications for developers, teams or users, then give a useful takeaway, \
-                 one relevant discussion question and three relevant hashtags. Use short, readable paragraphs or brief bullets. \
+                 one relevant discussion question. Finish with a separate line of 10–12 distinct, relevant hashtags (minimum 10), \
+                 mixing specific story topics and broader related technology or industry themes. Use single-word or CamelCase hashtags, separated by spaces; \
+                 never repeat tags or add unrelated trending tags simply to reach the count. Use short, readable paragraphs or brief bullets. \
                  Distinguish factual claims from implications; do not invent metrics, technical specs, launch details, dates, quotes or benefits. \
                  If the source is sparse, explain the practical context conservatively and acknowledge uncertainty rather than filling gaps with guesses. \
                  Do not write a source URL or a Source line; the application appends the actual selected article link. \
@@ -606,7 +634,7 @@ mod tests {
         [
             "A new software release offers teams a chance to review their existing development workflows. The announcement describes improvements to the tooling, but teams need to verify the changes against their own requirements before adopting the release.",
             "Why it matters: a change to a familiar development tool can affect maintenance, testing, and onboarding. Teams should compare the new workflow to their current process instead of assuming it will reduce cost or increase performance.",
-            "Practical takeaway: review the release notes, identify the affected components, and test the smallest representative workload in a non-production environment. What would you evaluate before adopting an update? #SoftwareEngineering #DeveloperTools #Technology",
+            "Practical takeaway: review the release notes, identify the affected components, and test the smallest representative workload in a non-production environment. What would you evaluate before adopting an update?\n\n#SoftwareEngineering #DeveloperTools #Technology #SoftwareDevelopment #ReleaseManagement #QualityAssurance #SoftwareTesting #DevOps #EngineeringTeams #ContinuousImprovement",
         ].join("\n\n")
     }
 
@@ -647,6 +675,41 @@ mod tests {
         let draft = decode_draft(Some(&body), &Draft::validate).unwrap();
         assert!(draft.poster.fits_brief());
         assert!(draft.post.chars().count() >= MIN_CAPTION_CHARS);
+    }
+
+    #[test]
+    fn requires_ten_distinct_hashtags_without_counting_embedded_or_bare_hashes() {
+        let post = detailed_caption();
+        assert_eq!(hashtag_count(&post), MIN_HASHTAGS);
+        assert!(validate_caption(&post).is_ok());
+        let nine = post.replace(" #ContinuousImprovement", "");
+        assert_eq!(hashtag_count(&nine), 9);
+        assert!(matches!(validate_caption(&nine), Err(detail) if detail.contains("received 9")));
+        let duplicates = format!("{nine} #softwareengineering #TECHNOLOGY #Technology");
+        assert_eq!(hashtag_count(&duplicates), 9);
+        assert!(compose_caption(&duplicates, "https://example.org/article").is_err());
+        assert_eq!(hashtag_count("C# C#Sharp word#Embedded ##Heading # #___ #123 #AI, (#ML) #Data_Science #AI"), 3);
+        let eleven = format!("{post} #TechNews");
+        assert_eq!(hashtag_count(&eleven), 11);
+        assert!(validate_caption(&eleven).is_ok());
+    }
+
+    #[tokio::test]
+    async fn insufficient_hashtags_get_a_correction_before_acceptance() {
+        let nine = detailed_caption().replace(" #ContinuousImprovement", "");
+        let invalid = draft_json(&nine, "New software release", "My backlog says hello.").to_string();
+        let (base, server) = scripted_server(vec![
+            (200, "", json!({"choices":[{"message":{"content":invalid},"finish_reason":"stop"}]})),
+            (200, "", valid_completion("Cloudflare")),
+        ]).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut generator = Generator::new(&client);
+        let plans = [test_plan("Cloudflare", &base, &["@cf/test/model"])];
+        let draft: Draft = generator.generate_with("Return JSON", &json!({}), &Draft::validate, &plans).await.unwrap();
+        assert_eq!(hashtag_count(&draft.post), 10);
+        let requests = server.await.unwrap();
+        assert!(requests[1].contains("at least 10 distinct relevant hashtags (received 9)"));
+        assert!(generator.diagnostics.iter().any(|d| d["reason"] == "draft_rejected_by_validation"));
     }
 
     #[test]
