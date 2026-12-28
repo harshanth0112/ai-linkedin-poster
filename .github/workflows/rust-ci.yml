@@ -29,7 +29,7 @@ jobs:
           cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml --example fixture_preview
           test -s image.jpg
           test -s preview.txt
-          jq -e '.status == "preview" and .fixture == true and (.concept | keys == ["headline", "punchline", "scene"]) and (.caption | contains("Source: https://"))' run-report.json
+          jq -e '.status == "preview" and .fixture == true and (.concept | keys == ["headline", "punchline", "scene"]) and (.caption | contains("Source: https://")) and (.caption_hashtag_count >= 10)' run-report.json
       - name: Upload content layout preview
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

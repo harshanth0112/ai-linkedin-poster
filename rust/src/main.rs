@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use linkedin_poster::{
-    generation::{compose_caption, Generator},
+    generation::{compose_caption, hashtag_count, Generator},
     linkedin::{self, LinkedIn, Outcome},
     news, render,
     state::{self, LiveGit, Phase},
@@ -147,6 +147,7 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
     report.value["caption_model"] = json!(generator.last_model);
     report.value["concept_model"] = json!(generator.last_model);
     let text = compose_caption(&draft.post, &article.link)?;
+    report.value["caption_hashtag_count"] = json!(hashtag_count(&draft.post));
     let concept = draft.poster;
     report.value["concept_provider"] = json!(generator.last_provider);
     let image_started = Instant::now();
