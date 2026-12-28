@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Checked = preview only; unchecked = publish from default branch only
+        description: Checked = preview only; unchecked = publish one eligible new story (including additional same-day posts) from default branch only
         type: boolean
         required: true
         default: true
