@@ -15,7 +15,7 @@ on:
       text_provider:
         description: Text provider for a hosted preview
         type: choice
-        options: [auto, groq, gemini]
+        options: [auto, groq, gemini, cloudflare]
         default: auto
 
 permissions:
@@ -51,6 +51,9 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          GROQ_MODELS: ${{ vars.GROQ_MODELS || 'qwen/qwen3.8-27b,openai/gpt-oss-20b' }}
+          GEMINI_MODELS: ${{ vars.GEMINI_MODELS || 'gemini-3.5-flash,gemini-3.1-flash-lite' }}
+          CF_TEXT_MODELS: ${{ vars.CF_TEXT_MODELS || '@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b' }}
           TEXT_PROVIDER: ${{ github.ref_name == 'codex/rust-preview-gemini' && 'gemini' || inputs.text_provider || 'auto' }}
         run: |
           cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- preview
@@ -109,6 +112,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          GROQ_MODELS: ${{ vars.GROQ_MODELS || 'qwen/qwen3.8-27b,openai/gpt-oss-20b' }}
+          GEMINI_MODELS: ${{ vars.GEMINI_MODELS || 'gemini-3.5-flash,gemini-3.1-flash-lite' }}
+          CF_TEXT_MODELS: ${{ vars.CF_TEXT_MODELS || '@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b' }}
           TEXT_PROVIDER: ${{ inputs.text_provider || 'auto' }}
         run: |
           cargo +1.91.1 run --locked --manifest-path rust/Cargo.toml -- publish

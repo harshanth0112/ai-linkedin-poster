@@ -9,7 +9,7 @@ Runs daily on a GitHub Actions cron job. Free to operate (uses free-tier APIs).
 ## ✨ Features
 
 - **Smart trending detection** — scores stories by recency, cross-outlet coverage, and Hacker News buzz, not just chronological order
-- **Multi-model LLM fallback** — uses catalog-validated Groq Qwen with Gemini fallback
+- **Multi-model LLM fallback** — the Rust pipeline tries catalog-validated Groq, Gemini, then Cloudflare Workers AI
 - **Multi-source image generation** — Cloudflare Workers AI with a local Pillow fallback
 - **Prompt injection protection** — RSS content is isolated in `<article>` tags and sanitised before reaching the LLM
 - **SSRF protection** — every redirect hop is validated against a feed-domain allowlist + private-IP block
@@ -299,8 +299,7 @@ MIT — do whatever you want, just don't commit your secrets.
 
 ### Provider and LinkedIn operations
 
-Text generation checks the Groq model catalog once per run and prefers
-`qwen/qwen3.8-27b`, with Gemini as fallback. Set `GROQ_API_KEY` and
+Rust text generation checks the Groq model catalog and tries configured Groq, Gemini, then Cloudflare Workers AI models with bounded retries. See [Rust configuration](rust/README.md) for model lists and generation failure diagnostics. Set `GROQ_API_KEY` and
 `GEMINI_API_KEY` as repository secrets. Cloudflare uses `CF_ACCOUNT_ID` and
 `CF_API_TOKEN`. Pillow renders a local poster if Cloudflare is unavailable.
 The Actions report records elapsed time by stage. The HN lookup fan-out is

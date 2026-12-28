@@ -29,7 +29,7 @@ for mode in preview publish; do
   check fail "$mode" '{"status":"no_eligible_story","seconds":{"total":1}}'
   check fail "$mode" '{"status":"no_eligible_story","seconds":{"total":1},"rss":{"feeds_succeeded":1},"eligibility":{"eligible_count":1}}'
   check fail "$mode" '{"status":"no_eligible_story","seconds":{"total":"1"},"rss":{"feeds_succeeded":1},"eligibility":{"eligible_count":0}}'
-  for status in failed rss_collection_failed publication_rejected publication_unconfirmed publication_reconciliation_required unknown; do
+  for status in failed rss_collection_failed generation_failed publication_rejected publication_unconfirmed publication_reconciliation_required unknown; do
     check fail "$mode" "{\"status\":\"$status\",\"seconds\":{\"total\":1}}"
   done
   check fail "$mode" 'not json'
