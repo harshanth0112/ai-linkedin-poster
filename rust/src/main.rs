@@ -69,6 +69,14 @@ async fn run(client: &Client, publish: bool, report: &mut Report) -> Result<&'st
         let git = LiveGit::authorize(&linkedin.author)?;
         linkedin.check().await?;
         report.stage("authentication", auth);
+        report.value["publication_policy"] = json!(if git.allows_additional_today() {
+            "manual_distinct_story"
+        } else {
+            "scheduled_once_per_day"
+        });
+        if git.allows_additional_today() {
+            println!("Explicit manual live run: an additional distinct story may be published today; duplicate and reconciliation guards remain active.");
+        }
         if let Some((day, post_id)) = git.confirmed_today()? {
             println!("Already published successfully for {day} IST; no additional post will be created.");
             report.value["daily_publication"] = json!({"date_ist": day, "post_id": post_id, "confirmed": true});

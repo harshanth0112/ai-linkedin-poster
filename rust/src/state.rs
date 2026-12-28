@@ -46,16 +46,46 @@ fn confirmed_for_day<'a>(records: &'a [Reservation], day: &str) -> Result<Option
         !records.iter().any(|record| matches!(record.phase, Phase::Attempted | Phase::NeedsReconciliation)),
         "an earlier publishing attempt requires reconciliation"
     );
-    if let Some(record) = records.iter().find(|record| record.day == day && record.phase == Phase::Confirmed) {
+    let mut first = None;
+    for record in records.iter().filter(|record| record.day == day && record.phase == Phase::Confirmed) {
         let id = record.post_id.as_deref().context("confirmed publication has no post ID")?;
         anyhow::ensure!(
             id.strip_prefix("urn:li:share:").or_else(|| id.strip_prefix("urn:li:ugcPost:"))
                 .is_some_and(|value| !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())),
             "confirmed publication has an invalid post ID"
         );
-        return Ok(Some(id));
+        first.get_or_insert(id);
     }
-    Ok(None)
+    Ok(first)
+}
+
+/// The same explicit manual-live check is used for workflow authorization
+/// and the limited exception to the once-per-day scheduled policy.
+fn explicit_manual_live(event: &Value, event_name: &str) -> bool {
+    event_name == "workflow_dispatch"
+        && (event["inputs"]["dry_run"] == "false" || event["inputs"]["dry_run"] == false)
+}
+
+fn daily_skip<'a>(records: &'a [Reservation], day: &str, manual_live: bool) -> Result<Option<&'a str>> {
+    // Validate confirmed receipts and block unresolved attempts in BOTH modes.
+    let confirmed = confirmed_for_day(records, day)?;
+    Ok(if manual_live { None } else { confirmed })
+}
+
+fn reservation_allowed(records: &[Reservation], day: &str, story: &str, manual_live: bool) -> Result<()> {
+    // A manual dispatch can only bypass a confirmed same-day receipt for a
+    // DIFFERENT topic. Never bypass reserved/attempted/uncertain records.
+    confirmed_for_day(records, day)?;
+    anyhow::ensure!(
+        !records.iter().any(|record| record.phase != Phase::Rejected && record.story == story),
+        "story already reserved or published"
+    );
+    anyhow::ensure!(
+        !records.iter().any(|record| record.day == day && record.phase != Phase::Rejected
+            && (!manual_live || record.phase != Phase::Confirmed)),
+        "day already reserved"
+    );
+    Ok(())
 }
 
 pub struct LiveGit {
@@ -63,6 +93,7 @@ pub struct LiveGit {
     branch: String,
     path: PathBuf,
     expected: String,
+    manual_live: bool,
 }
 
 pub fn live_branch(
@@ -76,8 +107,7 @@ pub fn live_branch(
         .as_str()
         .context("missing default branch")?;
     let scheduled_live = name == "schedule";
-    let manual_live = name == "workflow_dispatch"
-        && (event["inputs"]["dry_run"] == "false" || event["inputs"]["dry_run"] == false);
+    let manual_live = explicit_manual_live(event, name);
     let live = scheduled_live || manual_live;
     let rust_preview_workflow =
         workflow == format!("{repository}/.github/workflows/rust-preview.yml@{reference}");
@@ -114,9 +144,10 @@ impl LiveGit {
         );
         let event = serde_json::from_slice(&fs::read(env::var("GITHUB_EVENT_PATH")?)?)?;
         let repository = env::var("GITHUB_REPOSITORY")?;
+        let event_name = env::var("GITHUB_EVENT_NAME")?;
         let branch = live_branch(
             &event,
-            &env::var("GITHUB_EVENT_NAME")?,
+            &event_name,
             &env::var("GITHUB_REF")?,
             &env::var("GITHUB_WORKFLOW_REF")?,
             &repository,
@@ -140,6 +171,7 @@ impl LiveGit {
             branch,
             path,
             expected,
+            manual_live: explicit_manual_live(&event, &event_name),
         };
         state.verify_tip()?;
         Ok(state)
@@ -166,16 +198,22 @@ impl LiveGit {
         }
     }
 
-    /// Read-only preflight: a confirmed post today is a normal daily skip.
-    /// reserve() still verifies the remote and all day/story guards before creation.
+    pub fn allows_additional_today(&self) -> bool {
+        self.manual_live
+    }
+
+    /// Read-only preflight: a confirmed post today is a normal skip for
+    /// scheduled runs. Only explicitly authorized manual runs may continue.
+    /// reserve() still verifies the remote and all applicable guards.
     pub fn confirmed_today(&self) -> Result<Option<(String, String)>> {
         self.verify_tip()?;
         let day = Utc::now().with_timezone(&FixedOffset::east_opt(19_800).unwrap()).format("%F").to_string();
         let records = self.read()?;
-        Ok(confirmed_for_day(&records, &day)?.map(|id| (day, id.to_owned())))
+        Ok(daily_skip(&records, &day, self.manual_live)?.map(|id| (day, id.to_owned())))
     }
 
     pub fn reserve(&mut self, article: &Article) -> Result<Reservation> {
+        self.verify_tip()?;
         let day = Utc::now()
             .with_timezone(&FixedOffset::east_opt(19_800).unwrap())
             .format("%F")
@@ -186,17 +224,12 @@ impl LiveGit {
             !self.root.join(format!(".linkedin-publish-{day}")).exists(),
             "Python already reserved today's posting slot"
         );
+        reservation_allowed(&records, &day, &story, self.manual_live)?;
+        // Recheck URL/topic history immediately before reserving, rather than
+        // relying only on the earlier adaptive candidate selection.
         anyhow::ensure!(
-            !records.iter().any(|record| matches!(
-                record.phase,
-                Phase::Attempted | Phase::NeedsReconciliation
-            )),
-            "an earlier publishing attempt requires reconciliation"
-        );
-        anyhow::ensure!(
-            !records.iter().any(|record| record.phase != Phase::Rejected
-                && (record.day == day || record.story == story)),
-            "day or story already reserved"
+            !already_posted(article, &history_at(&self.root)?),
+            "story or topic already published"
         );
         let reservation = Reservation {
             phase: Phase::Reserved,
@@ -366,6 +399,122 @@ mod tests {
     }
 
     #[test]
+    fn manual_override_allows_only_a_distinct_story_after_confirmed_receipt() {
+        let day = "2026-12-28";
+        let previous_story = "https://example.org/already-posted";
+        let new_story = "https://example.org/new-story";
+        let confirmed = Reservation {
+            phase: Phase::Confirmed, day: day.into(), story: previous_story.into(),
+            post_id: Some("urn:li:share:123".into()),
+        };
+        let records = vec![confirmed];
+        assert_eq!(daily_skip(&records, day, false).unwrap(), Some("urn:li:share:123"));
+        assert!(daily_skip(&records, day, true).unwrap().is_none());
+        assert!(reservation_allowed(&records, day, new_story, false).is_err());
+        assert!(reservation_allowed(&records, day, new_story, true).is_ok());
+        // Duplicate URLs are blocked even across dates.
+        for attempt_day in [day, "2026-12-29"] {
+            assert!(reservation_allowed(&records, attempt_day, previous_story, true).is_err());
+        }
+    }
+
+    #[test]
+    fn manual_override_does_not_bypass_unresolved_or_reserved_same_day() {
+        let day = "2026-12-28";
+        for phase in [Phase::Reserved, Phase::Attempted, Phase::NeedsReconciliation] {
+            let records = vec![Reservation {
+                phase, day: day.into(), story: "https://example.org/other".into(), post_id: None,
+            }];
+            assert!(reservation_allowed(&records, day, "https://example.org/new", true).is_err());
+        }
+        let pending = vec![Reservation {
+            phase: Phase::NeedsReconciliation, day: "2026-12-27".into(),
+            story: "https://example.org/other".into(), post_id: None,
+        }];
+        assert!(daily_skip(&pending, day, true).is_err());
+        assert!(reservation_allowed(&pending, day, "https://example.org/new", true).is_err());
+        let broken_receipt = vec![Reservation {
+            phase: Phase::Confirmed, day: day.into(), story: "https://example.org/other".into(), post_id: None,
+        }];
+        assert!(daily_skip(&broken_receipt, day, true).is_err());
+    }
+
+    #[test]
+    fn additional_post_permission_requires_explicit_manual_live_event() {
+        let false_string = json!({"inputs":{"dry_run":"false"}});
+        let false_bool = json!({"inputs":{"dry_run":false}});
+        for event in [false_string, false_bool] {
+            assert!(explicit_manual_live(&event, "workflow_dispatch"));
+            assert!(!explicit_manual_live(&event, "schedule"));
+            assert!(!explicit_manual_live(&event, "push"));
+        }
+        for event in [json!({}), json!({"inputs":{"dry_run":true}}), json!({"inputs":{"dry_run":"true"}})] {
+            assert!(!explicit_manual_live(&event, "workflow_dispatch"));
+        }
+    }
+
+    #[test]
+    fn manual_second_story_is_persisted_with_distinct_receipt_and_history() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let remote = directory.path().join("remote.git");
+        let root = directory.path().join("work");
+        git(directory.path(), &["init", "--bare", "--initial-branch=main", remote.to_str().unwrap()])?;
+        git(directory.path(), &["init", "--initial-branch=main", root.to_str().unwrap()])?;
+        git(&root, &["config", "user.name", "Fixture"])?;
+        git(&root, &["config", "user.email", "fixture@example.com"])?;
+        git(&root, &["commit", "--allow-empty", "-m", "fixture"])?;
+        git(&root, &["remote", "add", "origin", remote.to_str().unwrap()])?;
+        git(&root, &["push", "origin", "main"])?;
+        let expected = git(&root, &["rev-parse", "HEAD"])?;
+        let mut live = LiveGit {
+            root, branch: "main".into(),
+            path: ".linkedin-publications/fixture.json".into(),
+            expected, manual_live: false,
+        };
+        let article = |title: &str, link: &str| Article {
+            title: title.into(), link: link.into(), publisher: "example.org".into(),
+            summary: "Fixture news story".into(), published_at: Utc::now(),
+            score: 7.0, corroborated: true,
+        };
+        let first = article("Linux kernel introduces scheduler update", "https://example.org/first");
+        let second = article("Satellite network launches broadband terminals", "https://example.org/second");
+        let alias = article("Linux kernel introduces scheduler update", "https://another.example/alias");
+        let caption = "#Linux #Hardware #Software #Engineering #Technology #Updates #Systems #Research #Developers #OpenSource";
+        let mut receipt = live.reserve(&first)?;
+        receipt.phase = Phase::Attempted;
+        live.persist(&receipt, None)?;
+        receipt.phase = Phase::Confirmed;
+        receipt.post_id = Some("urn:li:share:123".into());
+        live.persist(&receipt, Some((&first, caption)))?;
+        assert!(live.confirmed_today()?.is_some());
+        assert!(live.reserve(&second).is_err());
+
+        live.manual_live = true; // authorized manual-mode path, tested without credentials
+        assert!(live.confirmed_today()?.is_none());
+        assert!(live.reserve(&first).is_err());
+        assert!(live.reserve(&alias).is_err()); // final history check catches other URLs
+        let mut next = live.reserve(&second)?;
+        assert!(live.reserve(&article("New independent technology story", "https://example.org/third")).is_err());
+        next.phase = Phase::Attempted;
+        live.persist(&next, None)?;
+        next.phase = Phase::Confirmed;
+        next.post_id = Some("urn:li:share:456".into());
+        live.persist(&next, Some((&second, caption)))?;
+
+        let records: Vec<Reservation> = serde_json::from_str(&git(
+            &remote, &["show", "main:.linkedin-publications/fixture.json"]
+        )?)?;
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.phase == Phase::Confirmed));
+        assert!(records.iter().any(|r| r.post_id.as_deref() == Some("urn:li:share:123")));
+        assert!(records.iter().any(|r| r.post_id.as_deref() == Some("urn:li:share:456")));
+        let history = history_at(&live.root)?;
+        assert_eq!(history.len(), 2);
+        assert!(already_posted(&first, &history) && already_posted(&second, &history));
+        Ok(())
+    }
+
+    #[test]
     fn remote_reservation_rejects_competitor_and_persists_uncertainty() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let remote = directory.path().join("remote.git");
@@ -406,6 +555,7 @@ mod tests {
             branch: "main".into(),
             path: ".linkedin-publications/fixture.json".into(),
             expected: start.clone(),
+            manual_live: false,
         };
         let mut owner = store(first);
         let mut competitor = store(second);
