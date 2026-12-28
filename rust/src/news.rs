@@ -191,8 +191,6 @@ fn parse_entries(
                 .summary
                 .map(|summary| summary.content)
                 .unwrap_or_default();
-            let age = (now - published_at).num_seconds().max(0) as f64;
-            let score = weight + 3.0 * (1.0 - age / (hours as f64 * 3600.0)).max(0.0);
             diagnostics.accepted += 1;
             Some(Article {
                 title,
@@ -200,7 +198,9 @@ fn parse_entries(
                 publisher,
                 summary,
                 published_at,
-                score,
+                // The collection keeps raw source weights. Recency is added
+                // separately for each attempted selection window.
+                score: weight,
                 corroborated: false,
             })
         })
@@ -334,13 +334,35 @@ fn rank_with_diagnostics(
     articles
 }
 
-/// Collect once, preserving the existing deadlines and ranking policy.
+/// A single RSS snapshot, including raw per-article source weights.
+struct CollectionSnapshot {
+    now: DateTime<Utc>,
+    articles: Vec<Article>,
+    diagnostics: CollectionDiagnostics,
+}
+
+fn configured_feeds() -> Vec<&'static str> {
+    include_str!("feeds.txt").lines().filter(|line| !line.is_empty()).collect()
+}
+
+fn rank_window(
+    articles: &[Article],
+    now: DateTime<Utc>,
+    hours: i64,
+    diagnostics: &mut CollectionDiagnostics,
+) -> Vec<Article> {
+    let mut candidates = Vec::new();
+    for mut article in articles.iter().filter(|a| a.published_at >= now - Days::hours(hours)).cloned() {
+        let age = (now - article.published_at).num_seconds().max(0) as f64;
+        article.score += 3.0 * (1.0 - age / (hours as f64 * 3600.0)).max(0.0);
+        candidates.push(article);
+    }
+    rank_with_diagnostics(candidates, diagnostics)
+}
+
+/// Collect once, preserving the previous single-window API and ranking.
 pub async fn collect(client: &Client, hours: i64) -> (Vec<Article>, CollectionDiagnostics) {
-    let feeds: Vec<_> = include_str!("feeds.txt")
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect();
-    collect_from(client, hours, &feeds).await
+    collect_from(client, hours, &configured_feeds()).await
 }
 
 async fn collect_from(
@@ -348,6 +370,18 @@ async fn collect_from(
     hours: i64,
     feeds: &[&str],
 ) -> (Vec<Article>, CollectionDiagnostics) {
+    let snapshot = collect_snapshot_from(client, hours, feeds).await;
+    let mut diagnostics = snapshot.diagnostics;
+    let ranked = rank_window(&snapshot.articles, snapshot.now, hours, &mut diagnostics);
+    (ranked, diagnostics)
+}
+
+/// Fetch every feed only once, retaining entries in the largest configured window.
+async fn collect_snapshot_from(
+    client: &Client,
+    hours: i64,
+    feeds: &[&str],
+) -> CollectionSnapshot {
     let now = Utc::now();
     let mut diagnostics = CollectionDiagnostics {
         feeds_configured: feeds.len(),
@@ -373,8 +407,142 @@ async fn collect_from(
         }
     }
     diagnostics.feeds.sort_by(|a, b| a.feed.cmp(&b.feed));
-    let ranked = rank_with_diagnostics(articles, &mut diagnostics);
-    (ranked, diagnostics)
+    CollectionSnapshot { now, articles, diagnostics }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SelectionTier {
+    pub name: &'static str,
+    pub news_window_hours: i64,
+    pub min_score: f64,
+}
+
+/// Primary policy and an explicitly bounded fallback; corroboration is never
+/// relaxed between tiers. The same history predicate is used in every tier.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct AdaptivePolicy {
+    pub primary_window_hours: i64,
+    pub fallback_window_hours: i64,
+    pub primary_min_score: f64,
+    pub min_score_floor: f64,
+    pub require_corroboration: bool,
+}
+
+impl AdaptivePolicy {
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            (1..=168).contains(&self.primary_window_hours)
+                && (self.primary_window_hours..=168).contains(&self.fallback_window_hours),
+            "News windows must be between 1 and 168 hours, with fallback >= primary"
+        );
+        anyhow::ensure!(
+            self.primary_min_score.is_finite()
+                && self.min_score_floor.is_finite()
+                && self.min_score_floor <= self.primary_min_score,
+            "Score thresholds must be finite, with MIN_SCORE_FLOOR <= MIN_SCORE"
+        );
+        Ok(())
+    }
+
+    pub fn tiers(&self) -> Vec<SelectionTier> {
+        let mut tiers = vec![SelectionTier {
+            name: "primary",
+            news_window_hours: self.primary_window_hours,
+            min_score: self.primary_min_score,
+        }];
+        if self.fallback_window_hours > self.primary_window_hours {
+            tiers.push(SelectionTier {
+                name: "expanded_window",
+                news_window_hours: self.fallback_window_hours,
+                min_score: self.primary_min_score,
+            });
+        }
+        // Default thresholds: 6.7 -> 6.4 -> 6.0. A custom floor may
+        // disable relaxation or eliminate the intermediate step.
+        let intermediate = self.primary_min_score - 0.3;
+        if intermediate > self.min_score_floor {
+            tiers.push(SelectionTier {
+                name: "relaxed_score",
+                news_window_hours: self.fallback_window_hours,
+                min_score: intermediate,
+            });
+        }
+        if self.min_score_floor < self.primary_min_score {
+            tiers.push(SelectionTier {
+                name: "score_floor",
+                news_window_hours: self.fallback_window_hours,
+                min_score: self.min_score_floor,
+            });
+        }
+        tiers
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TierDiagnostics {
+    pub tier: SelectionTier,
+    pub eligibility: EligibilityDiagnostics,
+    pub duplicate_urls: usize,
+    pub duplicate_topics: usize,
+}
+
+pub struct AdaptiveSelection {
+    pub eligible: Vec<Article>,
+    pub collection: CollectionDiagnostics,
+    pub tiers: Vec<TierDiagnostics>,
+    pub selected_tier: Option<SelectionTier>,
+}
+
+pub async fn collect_adaptive(
+    client: &Client,
+    policy: AdaptivePolicy,
+    already_posted: impl Fn(&Article) -> bool,
+) -> Result<AdaptiveSelection> {
+    policy.validate()?;
+    let snapshot = collect_snapshot_from(client, policy.fallback_window_hours, &configured_feeds()).await;
+    Ok(select_adaptive(snapshot, policy, already_posted))
+}
+
+fn select_adaptive(
+    snapshot: CollectionSnapshot,
+    policy: AdaptivePolicy,
+    already_posted: impl Fn(&Article) -> bool,
+) -> AdaptiveSelection {
+    let mut result = AdaptiveSelection {
+        eligible: Vec::new(),
+        collection: snapshot.diagnostics,
+        tiers: Vec::new(),
+        selected_tier: None,
+    };
+    if !result.collection.has_successful_feed() {
+        return result;
+    }
+    let mut ranked = Vec::new();
+    let mut ranked_hours = None;
+    for tier in policy.tiers() {
+        // Re-rank on window changes only: the first tier cannot be affected by
+        // older coverage or by the wider recency normalization. Score-only
+        // tiers reuse that window's ranking and corroboration.
+        if ranked_hours != Some(tier.news_window_hours) {
+            ranked = rank_window(&snapshot.articles, snapshot.now, tier.news_window_hours, &mut result.collection);
+            ranked_hours = Some(tier.news_window_hours);
+        }
+        let (eligible, eligibility) = select_eligible(
+            ranked.clone(), tier.min_score, policy.require_corroboration, &already_posted,
+        );
+        result.tiers.push(TierDiagnostics {
+            tier,
+            eligibility,
+            duplicate_urls: result.collection.duplicate_urls,
+            duplicate_topics: result.collection.duplicate_topics,
+        });
+        if !eligible.is_empty() {
+            result.selected_tier = Some(tier);
+            result.eligible = eligible;
+            break;
+        }
+    }
+    result
 }
 
 /// First-rejection counters are mutually exclusive and cover every ranked story.
@@ -431,6 +599,140 @@ mod tests {
             score,
             corroborated,
         }
+    }
+
+    fn default_policy() -> AdaptivePolicy {
+        AdaptivePolicy {
+            primary_window_hours: 24,
+            fallback_window_hours: 48,
+            primary_min_score: 6.7,
+            min_score_floor: 6.0,
+            require_corroboration: true,
+        }
+    }
+
+    fn topic(now: DateTime<Utc>, title: &str, age_hours: i64, sources: usize) -> Vec<Article> {
+        (0..sources).map(|index| Article {
+            title: title.into(),
+            link: format!("https://source{index}.example/{}", title.replace(' ', "-")),
+            publisher: format!("source{index}.example"),
+            summary: "A sufficiently detailed fixture covering a real technology development for testing.".into(),
+            published_at: now - Days::hours(age_hours),
+            score: 2.9,
+            corroborated: false,
+        }).collect()
+    }
+
+    fn snapshot(now: DateTime<Utc>, articles: Vec<Article>) -> CollectionSnapshot {
+        CollectionSnapshot {
+            now, articles,
+            diagnostics: CollectionDiagnostics {
+                feeds_configured: 2, feeds_succeeded: 2, ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn primary_window_wins_even_when_older_story_would_score_higher() {
+        let now = Utc::now();
+        let fresh = "Linux kernel introduces scheduler update";
+        let mut articles = topic(now, fresh, 4, 2);
+        articles.extend(topic(now, "Satellite network launches broadband terminals", 30, 3));
+        let result = select_adaptive(snapshot(now, articles), default_policy(), |_| false);
+        assert_eq!(result.tiers.len(), 1);
+        assert_eq!(result.selected_tier.unwrap().name, "primary");
+        assert_eq!(result.eligible[0].title, fresh);
+        // Original 24h freshness normalization and same corroboration bonus.
+        assert!((result.eligible[0].score - 7.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn widening_window_enables_older_independently_corroborated_story() {
+        let now = Utc::now();
+        let title = "Satellite network launches broadband terminals";
+        let result = select_adaptive(snapshot(now, topic(now, title, 30, 3)), default_policy(), |_| false);
+        assert_eq!(result.tiers.len(), 2);
+        assert_eq!(result.tiers[0].eligibility.ranked_count, 0);
+        let tier = result.selected_tier.unwrap();
+        assert_eq!(tier.name, "expanded_window");
+        assert_eq!(tier.news_window_hours, 48);
+        assert_eq!(tier.min_score, 6.7);
+        assert!(result.eligible[0].corroborated);
+    }
+
+    #[test]
+    fn adaptive_threshold_stops_at_first_eligible_score_tier() {
+        let now = Utc::now();
+        let result = select_adaptive(
+            snapshot(now, topic(now, "Linux kernel introduces scheduler update", 20, 2)),
+            default_policy(), |_| false,
+        );
+        assert_eq!(result.tiers.len(), 3);
+        assert_eq!(result.selected_tier.unwrap().name, "relaxed_score");
+        assert!((result.selected_tier.unwrap().min_score - 6.4).abs() < 0.001);
+        assert_eq!(result.eligible.len(), 1);
+        assert!(result.eligible[0].score >= 6.4 && result.eligible[0].score < 6.7);
+
+        let result = select_adaptive(
+            snapshot(now, topic(now, "Linux kernel introduces scheduler update", 30, 2)),
+            default_policy(), |_| false,
+        );
+        assert_eq!(result.tiers.len(), 4);
+        assert_eq!(result.selected_tier.unwrap().name, "score_floor");
+        assert_eq!(result.selected_tier.unwrap().min_score, 6.0);
+        assert!(result.eligible[0].score >= 6.0 && result.eligible[0].score < 6.4);
+    }
+
+    #[test]
+    fn every_tier_preserves_history_corroboration_age_and_score_floor() {
+        let now = Utc::now();
+        let posted_title = "Linux kernel introduces scheduler update";
+        let mut articles = topic(now, posted_title, 5, 3);
+        // Use a different source URL so title/topic history is also exercised.
+        let history = vec![serde_json::json!({"title":posted_title,"link":"https://old.example/posted"})];
+        articles.extend(topic(now, "Satellite network launches broadband terminals", 49, 3));
+        articles.extend(topic(now, "Database engine improves query planning", 35, 2));
+        let mut single = topic(now, "Compiler introduces new memory analysis", 1, 1);
+        single[0].score = 7.0; // high raw score must still fail corroboration
+        articles.extend(single);
+        let result = select_adaptive(snapshot(now, articles), default_policy(), |article| {
+            crate::state::already_posted(article, &history)
+        });
+        assert!(result.eligible.is_empty());
+        assert!(result.selected_tier.is_none());
+        assert_eq!(result.tiers.len(), 4);
+        let final_counts = &result.tiers.last().unwrap().eligibility;
+        assert_eq!(final_counts.ranked_count, 3); // 49h topic excluded
+        assert_eq!(final_counts.already_posted, 1);
+        assert_eq!(final_counts.missing_corroboration, 1);
+        assert_eq!(final_counts.below_min_score, 1);
+        assert_eq!(final_counts.eligible_count, 0);
+        assert!(result.tiers.iter().all(|stage| stage.eligibility.eligible_count == 0));
+    }
+
+    #[test]
+    fn policy_bounds_and_strict_override_are_validated() {
+        let policy = default_policy();
+        assert!(policy.validate().is_ok());
+        assert_eq!(policy.tiers().len(), 4);
+        let strict = AdaptivePolicy {
+            fallback_window_hours: 24, min_score_floor: 6.7, ..policy
+        };
+        assert_eq!(strict.tiers().len(), 1);
+        assert!(AdaptivePolicy { fallback_window_hours: 23, ..policy }.validate().is_err());
+        assert!(AdaptivePolicy { fallback_window_hours: 169, ..policy }.validate().is_err());
+        assert!(AdaptivePolicy { min_score_floor: 7.0, ..policy }.validate().is_err());
+        assert!(AdaptivePolicy { primary_min_score: f64::NAN, ..policy }.validate().is_err());
+    }
+
+    #[test]
+    fn failed_collection_does_not_claim_tiers_were_exhausted() {
+        let result = select_adaptive(CollectionSnapshot {
+            now: Utc::now(), articles: vec![], diagnostics: CollectionDiagnostics::default()
+        }, default_policy(), |_| false);
+        assert!(result.tiers.is_empty());
+        assert!(result.selected_tier.is_none());
+        assert!(!result.collection.has_successful_feed());
     }
 
     #[test]
