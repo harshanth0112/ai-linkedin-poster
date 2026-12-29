@@ -64,5 +64,11 @@
     "day": "2026-12-28",
     "story": "https://www.androidauthority.com/galaxy-s27-leak-colors-hint-february-launch-3750015/",
     "post_id": "urn:li:share:7543195504533422080"
+  },
+  {
+    "phase": "reserved",
+    "day": "2026-12-29",
+    "story": "https://www.bleepingcomputer.com/news/security/blackboard-confirms-security-breach-behind-global-lms-outage/",
+    "post_id": null
   }
 ]
