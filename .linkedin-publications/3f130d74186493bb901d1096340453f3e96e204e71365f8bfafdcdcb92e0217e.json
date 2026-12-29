@@ -66,9 +66,9 @@
     "post_id": "urn:li:share:7543195504533422080"
   },
   {
-    "phase": "attempted",
+    "phase": "confirmed",
     "day": "2026-12-29",
     "story": "https://www.bleepingcomputer.com/news/security/blackboard-confirms-security-breach-behind-global-lms-outage/",
-    "post_id": null
+    "post_id": "urn:li:share:7543614694360788992"
   }
 ]
