@@ -76,5 +76,11 @@
     "day": "2026-12-30",
     "story": "https://www.securityweek.com/google-working-to-identify-hacker-who-stole-gemini-ai-code/",
     "post_id": "urn:li:share:7543974787832930304"
+  },
+  {
+    "phase": "reserved",
+    "day": "2026-12-31",
+    "story": "https://www.androidauthority.com/ces-2027-what-to-expect-3748244/",
+    "post_id": null
   }
 ]
