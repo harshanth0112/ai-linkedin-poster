@@ -82,5 +82,11 @@
     "day": "2026-12-31",
     "story": "https://www.androidauthority.com/ces-2027-what-to-expect-3748244/",
     "post_id": "urn:li:share:7544337907525025793"
+  },
+  {
+    "phase": "reserved",
+    "day": "2027-01-01",
+    "story": "https://www.theverge.com/news/1063637/death-bets-prediction-market-law",
+    "post_id": null
   }
 ]
