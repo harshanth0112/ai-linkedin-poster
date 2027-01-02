@@ -88,5 +88,11 @@
     "day": "2027-01-01",
     "story": "https://www.theverge.com/news/1063637/death-bets-prediction-market-law",
     "post_id": "urn:li:share:7544704211200983040"
+  },
+  {
+    "phase": "reserved",
+    "day": "2027-01-02",
+    "story": "https://9to5mac.com/2027/01/01/plaud-discloses-data-breach-says-recordings-transcriptions-and-ai-summaries-were-accessed/",
+    "post_id": null
   }
 ]
